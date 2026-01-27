@@ -10,6 +10,7 @@ import logging
 import ssl
 hooks = events.HookCollection()
 mqtt_client = None
+config = MQTTConfig()
 @hooks.on(events.RawEvent)
 def log_event(event):
     if event.kind == EventType.INFO:
@@ -20,7 +21,6 @@ def log_event(event):
       print(event.msg)
 @hooks.on(events.NewMessage)
 def new_message(event):
-  config = MQTTConfig()
   global mqtt_client
   snapshot = event.message_snapshot
   if snapshot.chat.id != 13: return
@@ -47,7 +47,6 @@ async def main():
   account = accounts[0]
   chat = account.get_chat_by_id(13)
   bot = Bot(account,hooks)
-  config = MQTTConfig()
   async with aiomqtt.Client(**config.aiomqtt_config,tls_context=ssl.create_default_context()) as client:
     mqtt_client = client
     t = threading.Thread(target=bot.run_forever,args=(),)
@@ -58,12 +57,15 @@ async def main():
     parser = MeshtasticMessageParser(config)
     async for message in client.messages:
       parsed_message = parser.parse_message(message.payload)
+      envelope = mqtt_pb2.ServiceEnvelope()
+      envelope.ParseFromString(message.payload)
+      sender = getattr(envelope.packet,"from")
       if isinstance(parsed_message,MeshtasticTextMessage):
         print(f"Received text message: {parsed_message.text}")
         if parsed_message.text == "!ping":
           message = MeshtasticTextMessage("pong",config)
           await client.publish(config.publish_topic,bytes(message))
         else:
-          dmessage = chat.send_message(text=parsed_message.text)
+          dmessage = chat.send_message(text=parsed_message.text,override_sender_name=str(sender))
 if __name__ == "__main__":
   asyncio.run(main())
