@@ -7,6 +7,7 @@ from meshtastic.protobuf import mesh_pb2, mqtt_pb2, portnums_pb2
 from deltachat_rpc_client import Rpc, DeltaChat, EventType, events, Bot
 import threading
 import logging
+import ssl
 hooks = events.HookCollection()
 mqtt_client = None
 @hooks.on(events.RawEvent)
@@ -47,7 +48,7 @@ async def main():
   chat = account.get_chat_by_id(13)
   bot = Bot(account,hooks)
   config = MQTTConfig()
-  async with aiomqtt.Client(**config.aiomqtt_config) as client:
+  async with aiomqtt.Client(**config.aiomqtt_config,tls_context=ssl.create_default_context()) as client:
     mqtt_client = client
     t = threading.Thread(target=bot.run_forever,args=(),)
     t.start()
