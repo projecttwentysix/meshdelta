@@ -1,6 +1,6 @@
 # Meshdelta
 
-Meshdelta is a WIP Meshtastic<->Delta Chat
+Meshdelta is a WIP Meshtastic<->Delta Chat bridge
 
 # How to setup
 ## Requirements
