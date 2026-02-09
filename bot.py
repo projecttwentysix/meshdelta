@@ -1,21 +1,180 @@
 import asyncio
 import aiomqtt
-from meshage.config import MQTTConfig
-from meshage.messages import (
-    MeshtasticNodeInfoMessage,
-    MeshtasticTextMessage,
-    MeshtasticMessage,
-)
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from meshtastic.protobuf import mesh_pb2, mqtt_pb2, portnums_pb2
 from deltachat_rpc_client import Rpc, DeltaChat, EventType, events, Bot
+from contextlib import suppress
 import threading
 import logging
 import ssl
+from configparser import ConfigParser, NoSectionError
+from typing import Dict, TypedDict
+import base64
+import os
+from abc import ABC, abstractmethod
+from meshtastic import BROADCAST_NUM
+import random
+def xor_checksum(data: bytes) -> int:
+    checksum: int = 0
+    for char in data:
+        checksum ^= char
+    return checksum
+class ConfigSet(TypedDict):
+    host: str
+    port: int
+    username: str
+    password: str
+    root_topic: str
+    channel: str
+    userid: int
+    keys: Dict
+    chats: Dict
+
+class MQTTConfig:
+    def __init__(self):
+        self.defaults()
+        self.load_config()
+        self.load_env()
+
+    def defaults(self):
+        self.config: ConfigSet = {
+            "host": "mqtt.meshtastic.org",
+            "port": 1883,
+            "username": "meshdev",
+            "password": "large4cats",
+            "root_topic": "msh/US",
+            "userid": 452664778,
+            "keys": {},
+            "chats": {}
+        }
+
+    def load_config(self):
+        config = ConfigParser()
+        with suppress(FileNotFoundError, NoSectionError):
+            config.read("mqtt.conf")
+            for key in self.config:
+                if key == "keys" or key == "chats": continue
+                value = config.get("mqtt", key)
+                if isinstance(self.config[key], int):
+                    value = int(value)
+                if value:
+                    self.config[key] = value
+                self.config['keys'] = config['keys']
+            for c in config['chats']:
+              self.config['chats'][c] = config.get("chats",c)
+    def load_env(self):
+        for key in self.config:
+            value = os.getenv(f"MQTT_{key.upper()}")
+            if value:
+                self.config[key] = value
+
+    @property
+    def userid(self) -> str:
+        return "!%08x" % self.config["userid"]
+
+
+    def publish_topic(self,channel) -> str:
+        return f"{self.config['root_topic']}/2/e/{channel}/{self.userid}"
+
+    def receive_topic(self,channel) -> str:
+        return f"{self.config['root_topic']}/2/e/{channel}/#"
+
+    @property
+    def keys(self) -> Dict:
+      keys = {}
+      for c in self.config['keys']:
+        keys[c] = base64.b64decode(self.config['keys'][c].encode("ascii"))
+      return keys
+    @property
+    def chats(self) -> Dict:
+      return self.config['chats']
+    def encoded_channel(self,channel) -> int:
+        key = self.config["keys"][channel].replace("-", "+").replace("_", "/")
+        key_bytes = base64.b64decode(key.encode("utf-8"))
+        h_key = xor_checksum(key_bytes)
+        h_name = xor_checksum(channel.encode("utf-8"))
+        return h_name ^ h_key
+
+    @property
+    def aiomqtt_config(self) -> Dict[str, str | int]:
+        return {
+            "hostname": self.config["host"],
+            "port": self.config["port"],
+            "username": self.config["username"],
+            "password": self.config["password"],
+        }
+
+
+class MeshtasticMessage(ABC):
+    type: portnums_pb2.PortNum.ValueType
+
+    @abstractmethod
+    def __init__(self, payload: bytes, config: MQTTConfig, channel_id):
+        self.config = config
+        self.message_id = self.generate_message_id()
+        self.payload = payload
+        self.channel_id = channel_id
+
+    def generate_message_id(self) -> int:
+        return random.getrandbits(32)
+
+    def encrypt_packet(self, packet: mesh_pb2.MeshPacket) -> bytes:
+        data_msg = mesh_pb2.Data()
+        data_msg.portnum = self.type
+        data_msg.payload = self.payload
+        data_msg.bitfield = 1
+
+        nonce_packet_id = packet.id.to_bytes(8, "little")
+        nonce_from_node = getattr(packet, "from").to_bytes(8, "little")
+        nonce = nonce_packet_id + nonce_from_node
+        encryptor = Cipher(
+            algorithms.AES(self.config.keys[self.channel_id]), modes.CTR(nonce), backend=default_backend()
+        ).encryptor()
+        return encryptor.update(data_msg.SerializeToString()) + encryptor.finalize()
+
+    def packet(self) -> mesh_pb2.MeshPacket:
+        packet = mesh_pb2.MeshPacket()
+        packet.id = self.message_id
+        setattr(
+            packet, "from", self.config.config["userid"]
+        )
+        packet.to = BROADCAST_NUM
+        packet.want_ack = False
+        packet.channel = self.config.encoded_channel(self.channel_id)
+        packet.hop_limit = 3
+        packet.hop_start = 3
+        packet.encrypted = self.encrypt_packet(packet)
+        return packet
+
+    def service_envelope(self, packet: mesh_pb2.MeshPacket) -> mqtt_pb2.ServiceEnvelope:
+        envelope = mqtt_pb2.ServiceEnvelope()
+        envelope.packet.CopyFrom(packet)
+        envelope.channel_id = self.channel_id
+        envelope.gateway_id = self.config.userid
+        return envelope
+
+    def __bytes__(self) -> bytes:
+        return self.service_envelope(self.packet()).SerializeToString()
+
+
+class MeshtasticTextMessage(MeshtasticMessage):
+    def __init__(self, payload: str | None = None, config: MQTTConfig | None = None, channel_id = None):
+        self.type = portnums_pb2.TEXT_MESSAGE_APP
+        if payload is not None or config is not None:
+            super().__init__(payload.encode("utf-8"), config, channel_id)
+
+    @classmethod
+    def decode(cls, packet: mesh_pb2.MeshPacket) -> "MeshtasticTextMessage":
+        obj = cls()
+        cls.message_id = packet.id
+        cls.text = packet.decoded.payload.decode("utf-8")
+        return obj
 
 hooks = events.HookCollection()
 mqtt_client = None
+
+
 config = MQTTConfig()
 
 
@@ -33,14 +192,21 @@ def log_event(event):
 def new_message(event):
     global mqtt_client
     snapshot = event.message_snapshot
-    if snapshot.chat.id != 13:
-        return
+    channel_id = None
+    for c in config.chats:
+      cid = config.chats[c]
+      cid = int(cid)
+      if cid == snapshot.chat.id:
+        channel_id = int(config.chats[c])
+    if snapshot.text == "/bridge":
+      snapshot.chat.send_text(f"This chat's id is {snapshot.chat.id} and meshtastic chat id is {channel_id}")
     sender_snapshot = snapshot.sender.get_snapshot()
+    if not channel_id: return
     if snapshot.text == "": return
     message = MeshtasticTextMessage(
-        f"{sender_snapshot['display_name']}: {snapshot.text}", config
+        f"{sender_snapshot['display_name']}: {snapshot.text}", config, channel_id
     )
-    asyncio.run(mqtt_client.publish(config.publish_topic, bytes(message)))
+    asyncio.run(mqtt_client.publish(config.publish_topic(channel_id), bytes(message)))
 
 
 class MeshtasticNodeInfoMessage(MeshtasticMessage):
@@ -76,19 +242,17 @@ class MeshtasticMessageParser:
             print(f"Failed to parse service envelope")
             return None
 
+
         if getattr(service_envelope.packet, "from") == self.config.config["userid"]:
             print(f"Ignoring message from self")
             return None
 
-        print(
-            f"Received message from {getattr(service_envelope.packet, 'from')}"
-        )
-
+        print(f"Received message from {getattr(service_envelope.packet, 'from')}")
         if service_envelope.packet.HasField(
             "encrypted"
         ) and not service_envelope.packet.HasField("decoded"):
             try:
-                self.decrypt_packet(service_envelope.packet)
+                self.decrypt_packet(service_envelope.packet,self.config.keys[service_envelope.channel_id])
             except Exception:
                 logging.exception(f"Failed to decrypt packet")
                 return None
@@ -103,12 +267,12 @@ class MeshtasticMessageParser:
             )
         return None
 
-    def decrypt_packet(self, packet: mesh_pb2.MeshPacket):
+    def decrypt_packet(self, packet: mesh_pb2.MeshPacket, key: bytes):
         nonce_packet_id = getattr(packet, "id").to_bytes(8, "little")
         nonce_from_node = getattr(packet, "from").to_bytes(8, "little")
         nonce = nonce_packet_id + nonce_from_node
         decryptor = Cipher(
-            algorithms.AES(self.config.key), modes.CTR(nonce), backend=default_backend()
+            algorithms.AES(key), modes.CTR(nonce), backend=default_backend()
         ).decryptor()
         decrypted_bytes = (
             decryptor.update(getattr(packet, "encrypted")) + decryptor.finalize()
@@ -120,7 +284,7 @@ class MeshtasticMessageParser:
 
 
 class MyNodeInfo(MeshtasticMessage):
-    def __init__(self, config: MQTTConfig):
+    def __init__(self, config: MQTTConfig, channel_id):
         self.type = portnums_pb2.NODEINFO_APP
         payload = mesh_pb2.User()
         payload.id = config.userid
@@ -128,7 +292,7 @@ class MyNodeInfo(MeshtasticMessage):
         payload.long_name = f"Project26 Mail"
         payload.hw_model = mesh_pb2.HardwareModel.PRIVATE_HW
         payload.is_unmessagable = True
-        super().__init__(payload.SerializeToString(), config)
+        super().__init__(payload.SerializeToString(), config, channel_id)
 
 
 async def main():
@@ -143,28 +307,31 @@ async def main():
     async with aiomqtt.Client(
         **config.aiomqtt_config, tls_context=ssl.create_default_context()
     ) as client:
+        print("Connected to mqtt")
         mqtt_client = client
+        print("Starting bot thread")
         t = threading.Thread(
             target=bot.run_forever,
             args=(),
         )
         t.start()
-        await client.subscribe(config.receive_topic)
-        message = MyNodeInfo(config)
-        await client.publish(config.publish_topic, bytes(message))
+        print("Starting subscribing")
+        for c in config.keys:
+          print("Subscribing to",c,config.receive_topic(c))
+          await client.subscribe(config.receive_topic(c))
+          message = MyNodeInfo(config,c)
+          await client.publish(config.publish_topic(c), bytes(message))
         parser = MeshtasticMessageParser(config)
         async for message in client.messages:
+            print("Parsing message")
             parsed_message = parser.parse_message(message.payload)
             envelope = mqtt_pb2.ServiceEnvelope()
             envelope.ParseFromString(message.payload)
             sender = getattr(envelope.packet, "from")
             if isinstance(parsed_message, MeshtasticTextMessage):
                 print(f"Received text message: {parsed_message.text}")
-                if parsed_message.text == "!ping":
-                    message = MeshtasticTextMessage("pong", config)
-                    await client.publish(config.publish_topic, bytes(message))
-                else:
-                    dmessage = chat.send_message(
+                if not (envelope.channel_id in config.chats): continue
+                account.get_chat_by_id(config.chats[envelope.channel_id]).send_message(
                         text=parsed_message.text, override_sender_name=str(sender)
                     )
             elif isinstance(parsed_message, MeshtasticNodeInfoMessage):
