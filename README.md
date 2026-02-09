@@ -1,0 +1,30 @@
+# Meshdelta
+
+Meshdelta is a WIP Meshtastic<->Delta Chat
+
+# How to setup
+## Requirements
+1. Python
+2. [meshage](https://pypi.org/project/meshage/)
+3. [deltachat-rpc-client](https://pypi.org/project/deltachat-rpc-client/)
+
+## Configuration
+1. Create mqtt.conf and specify your values
+```ini
+[mqtt]
+host=mqtt.meshtastic.org
+port=8883
+username=meshdev
+password=large4cats
+root_topic=msh/US
+channel=LongFast
+userid=<random user id>
+key=AQ==
+```
+2. Copy bot's `accounts` dir to same place as bot.py
+Launch bot with `python bot.py`
+
+# What is missing
+1. Multi-channel
+2. Displaying nicknames instead of node id
+3. Something other?
