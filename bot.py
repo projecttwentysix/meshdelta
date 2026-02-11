@@ -194,12 +194,13 @@ def new_message(event):
     snapshot = event.message_snapshot
     channel_id = None
     for c in config.chats:
-      cid = config.chats[c]
-      cid = int(cid)
-      if cid == snapshot.chat.id:
-        channel_id = int(config.chats[c])
+      if int(config.chats[c]) == snapshot.chat.id:
+        channel_id = c
     if snapshot.text == "/bridge":
-      snapshot.chat.send_text(f"This chat's id is {snapshot.chat.id} and meshtastic chat id is {channel_id}")
+      print("Received bridge command")
+      msg = snapshot.chat.send_message(text=f"This chat's id is {snapshot.chat.id} and meshtastic chat id is {channel_id}")
+      print(msg)
+      return
     sender_snapshot = snapshot.sender.get_snapshot()
     if not channel_id: return
     if snapshot.text == "": return
@@ -254,7 +255,7 @@ class MeshtasticMessageParser:
             try:
                 self.decrypt_packet(service_envelope.packet,self.config.keys[service_envelope.channel_id])
             except Exception:
-                logging.exception(f"Failed to decrypt packet")
+                print(f"Failed to decrypt packet")
                 return None
 
         if service_envelope.packet.decoded.portnum == portnums_pb2.TEXT_MESSAGE_APP:
@@ -262,7 +263,7 @@ class MeshtasticMessageParser:
         elif service_envelope.packet.decoded.portnum == portnums_pb2.NODEINFO_APP:
             return MeshtasticNodeInfo.decode(service_envelope.packet)
         else:
-            logging.warning(
+            print(
             f"Unknown message type: {service_envelope.packet.decoded.portnum}"
             )
         return None
@@ -316,6 +317,7 @@ async def main():
         )
         t.start()
         print("Starting subscribing")
+        print(config.keys)
         for c in config.keys:
           print("Subscribing to",c,config.receive_topic(c))
           await client.subscribe(config.receive_topic(c))
@@ -331,7 +333,7 @@ async def main():
             if isinstance(parsed_message, MeshtasticTextMessage):
                 print(f"Received text message: {parsed_message.text}")
                 if not (envelope.channel_id in config.chats): continue
-                account.get_chat_by_id(config.chats[envelope.channel_id]).send_message(
+                account.get_chat_by_id(int(config.chats[envelope.channel_id])).send_message(
                         text=parsed_message.text, override_sender_name=str(sender)
                     )
             elif isinstance(parsed_message, MeshtasticNodeInfoMessage):
