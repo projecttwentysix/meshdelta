@@ -305,9 +305,10 @@ async def main():
     account = accounts[0]
     chat = account.get_chat_by_id(13)
     bot = Bot(account, hooks)
-    async with aiomqtt.Client(
+    try:
+      async with aiomqtt.Client(
         **config.aiomqtt_config, tls_context=ssl.create_default_context()
-    ) as client:
+      ) as client:
         print("Connected to mqtt")
         mqtt_client = client
         print("Starting bot thread")
@@ -334,7 +335,7 @@ async def main():
                 print(f"Received text message: {parsed_message.text}")
                 if not (envelope.channel_id in config.chats): continue
                 account.get_chat_by_id(int(config.chats[envelope.channel_id])).send_message(
-                        text=parsed_message.text, override_sender_name=str(sender)
+                        text=parsed_message.text, override_sender_name="%08x" % sender
                     )
             elif isinstance(parsed_message, MeshtasticNodeInfoMessage):
                 print(
@@ -342,7 +343,10 @@ async def main():
                 )
             else:
                print("Parser returned none")
-
+    except aiomqtt.exceptions.MqttCodeError:
+      print("Reconnecting")
+      with contextlib.supress(aiomqtt.exceptions.MqttCodeError): await client.__aexit__(None,None,None)
+      with contextlib.supress(aiomqtt.exceptions.MqttCodeError): await client.__aenter__()
 
 if __name__ == "__main__":
     asyncio.run(main())
