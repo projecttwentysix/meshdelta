@@ -17,9 +17,11 @@ port=8883
 username=meshdev
 password=large4cats
 root_topic=msh/US
-channel=LongFast
 userid=<random user id>
-key=AQ==
+[keys]
+longfast=1PG7OiApB1nwvP+rz05pAQ==
+[chats]
+13=longfast
 ```
 2. Copy bot's `accounts` dir to same place as bot.py
 Launch bot with `python bot.py`
