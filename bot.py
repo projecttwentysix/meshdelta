@@ -295,6 +295,13 @@ class MyNodeInfo(MeshtasticMessage):
         payload.is_unmessagable = True
         super().__init__(payload.SerializeToString(), config, channel_id)
 
+async def subscribe_and_initial_publish(client, config):
+    for c in config.keys:
+        topic = config.receive_topic(c)
+        print(f"Subscribing to {c} {topic}")
+        await client.subscribe(topic)
+        message = MyNodeInfo(config, c)
+        await client.publish(config.publish_topic(c), bytes(message))
 
 async def main():
     global mqtt_client
@@ -305,27 +312,19 @@ async def main():
     account = accounts[0]
     chat = account.get_chat_by_id(13)
     bot = Bot(account, hooks)
-    try:
-      async with aiomqtt.Client(
-        **config.aiomqtt_config, tls_context=ssl.create_default_context()
-      ) as client:
-        print("Connected to mqtt")
-        mqtt_client = client
-        print("Starting bot thread")
-        t = threading.Thread(
-            target=bot.run_forever,
-            args=(),
-        )
-        t.start()
-        print("Starting subscribing")
-        print(config.keys)
-        for c in config.keys:
-          print("Subscribing to",c,config.receive_topic(c))
-          await client.subscribe(config.receive_topic(c))
-          message = MyNodeInfo(config,c)
-          await client.publish(config.publish_topic(c), bytes(message))
-        parser = MeshtasticMessageParser(config)
-        async for message in client.messages:
+    t = threading.Thread(target=bot.run_forever)
+    t.start()
+    while True:
+      try:
+        async with aiomqtt.Client(
+          **config.aiomqtt_config, tls_context=ssl.create_default_context()
+        ) as client:
+          print("Connected to mqtt")
+          mqtt_client = client
+          print("Starting bot thread")
+          await subscribe_and_initial_publish(client,config)
+          parser = MeshtasticMessageParser(config)
+          async for message in client.messages:
             print("Parsing message")
             parsed_message = parser.parse_message(message.payload)
             envelope = mqtt_pb2.ServiceEnvelope()
@@ -343,10 +342,12 @@ async def main():
                 )
             else:
                print("Parser returned none")
-    except aiomqtt.exceptions.MqttCodeError:
-      print("Reconnecting")
-      with contextlib.supress(aiomqtt.exceptions.MqttCodeError): await client.__aexit__(None,None,None)
-      with contextlib.supress(aiomqtt.exceptions.MqttCodeError): await client.__aenter__()
-
+      except aiomqtt.exceptions.MqttCodeError as e:
+        print(f"MQTT Error: {e}. Reconnecting in 5 seconds...")
+        mqtt_client = None
+        await asyncio.sleep(5)
+      except Exception as e:
+        print(f"Unexcepted error: {e}")
+        await asyncio.sleep(5)
 if __name__ == "__main__":
     asyncio.run(main())
