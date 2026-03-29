@@ -27,5 +27,4 @@ longfast=1PG7OiApB1nwvP+rz05pAQ==
 Launch bot with `python bot.py`
 
 # What is missing
-1. Displaying nicknames instead of node id
-2. Something other?
+1. Something other?
