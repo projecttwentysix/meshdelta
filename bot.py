@@ -79,7 +79,9 @@ class MQTTConfig:
 
     def receive_topic(self,channel) -> str:
         return f"{self.config['root_topic']}/2/e/{channel}/#"
-
+    @property
+    def common_topic(self):
+        return f"{self.config['root_topic']}/2/proto/#"
     @property
     def keys(self) -> Dict:
       keys = {}
@@ -211,7 +213,7 @@ def new_message(event):
 
 
 class MeshtasticNodeInfoMessage(MeshtasticMessage):
-    def __init__():
+    def __init__(self, payload: str | None = None, config: MQTTConfig | None = None, channel_id = None):
         self.type = portnums_pb2.NODEINFO_APP
         if payload is not None or config is not None:
             super().__init__(payload.encode("utf8"), config)
@@ -219,10 +221,12 @@ class MeshtasticNodeInfoMessage(MeshtasticMessage):
     @classmethod
     def decode(cls, packet: mesh_pb2.MeshPacket) -> "MeshtasticNodeInfo":
         obj = cls()
-        cls.message_id = packet.id
-        cls.short_name = packet.short_name
-        cls.long_name = packet.long_name
-
+        user = mesh_pb2.User()
+        user.ParseFromString(packet.decoded.payload)
+        obj.id = user.id
+        obj.short_name = user.short_name
+        obj.long_name = user.long_name
+        return obj
 
 class MeshtasticMessageParser:
     def __init__(self, config: MQTTConfig):
@@ -259,9 +263,11 @@ class MeshtasticMessageParser:
                 return None
 
         if service_envelope.packet.decoded.portnum == portnums_pb2.TEXT_MESSAGE_APP:
+            print("Decoded as text")
             return MeshtasticTextMessage.decode(service_envelope.packet)
         elif service_envelope.packet.decoded.portnum == portnums_pb2.NODEINFO_APP:
-            return MeshtasticNodeInfo.decode(service_envelope.packet)
+            print("Decoded as nodeinfo")
+            return MeshtasticNodeInfoMessage.decode(service_envelope.packet)
         else:
             print(
             f"Unknown message type: {service_envelope.packet.decoded.portnum}"
@@ -296,6 +302,8 @@ class MyNodeInfo(MeshtasticMessage):
         super().__init__(payload.SerializeToString(), config, channel_id)
 
 async def subscribe_and_initial_publish(client, config):
+    print(f"Subscribing to common topic {config.common_topic}")
+    await client.subscribe(config.common_topic)
     for c in config.keys:
         topic = config.receive_topic(c)
         print(f"Subscribing to {c} {topic}")
@@ -304,6 +312,7 @@ async def subscribe_and_initial_publish(client, config):
         await client.publish(config.publish_topic(c), bytes(message))
 
 async def main():
+    nodes = {}
     global mqtt_client
     rpc = Rpc()
     rpc.start()
@@ -313,7 +322,7 @@ async def main():
     chat = account.get_chat_by_id(13)
     bot = Bot(account, hooks)
     t = threading.Thread(target=bot.run_forever)
-    t.start()
+    bot_started = False
     while True:
       try:
         async with aiomqtt.Client(
@@ -322,6 +331,9 @@ async def main():
           print("Connected to mqtt")
           mqtt_client = client
           print("Starting bot thread")
+          if not bot_started:
+            bot_started = True
+            t.start()
           await subscribe_and_initial_publish(client,config)
           parser = MeshtasticMessageParser(config)
           async for message in client.messages:
@@ -333,12 +345,16 @@ async def main():
             if isinstance(parsed_message, MeshtasticTextMessage):
                 print(f"Received text message: {parsed_message.text}")
                 if not (envelope.channel_id in config.chats): continue
+                print(nodes)
+                print("!%08x" % sender)
+                sender_name = nodes.get("!%08x" % sender,"%08x" % sender)
                 account.get_chat_by_id(int(config.chats[envelope.channel_id])).send_message(
-                        text=parsed_message.text, override_sender_name="%08x" % sender
+                        text=parsed_message.text, override_sender_name=sender_name
                     )
             elif isinstance(parsed_message, MeshtasticNodeInfoMessage):
+                nodes[parsed_message.id] = parsed_message.long_name
                 print(
-                    f"Found new node {parsed_message.long_name} ({parsed_message.short_name}) with id {parsed_message.message_id}"
+                    f"Found new node {parsed_message.long_name} ({parsed_message.short_name}) with id {parsed_message.id}"
                 )
             else:
                print("Parser returned none")
