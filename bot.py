@@ -15,6 +15,7 @@ import os
 from abc import ABC, abstractmethod
 from meshtastic import BROADCAST_NUM
 import random
+import json
 def xor_checksum(data: bytes) -> int:
     checksum: int = 0
     for char in data:
@@ -313,6 +314,10 @@ async def subscribe_and_initial_publish(client, config):
 
 async def main():
     nodes = {}
+    try:
+      with open("nodes.json",'r') as f: nodes = json.load(f)
+    except:
+      nodes = {}
     global mqtt_client
     rpc = Rpc()
     rpc.start()
@@ -353,6 +358,7 @@ async def main():
                     )
             elif isinstance(parsed_message, MeshtasticNodeInfoMessage):
                 nodes[parsed_message.id] = parsed_message.long_name
+                with open("nodes.json",'w') as f: json.dump(nodes,f)
                 print(
                     f"Found new node {parsed_message.long_name} ({parsed_message.short_name}) with id {parsed_message.id}"
                 )
