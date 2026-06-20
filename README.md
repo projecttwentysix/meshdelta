@@ -28,3 +28,6 @@ Launch bot with `python bot.py`
 
 # What is missing
 1. Something other?
+
+support the project - 
+monero:48zwQPpAqkKLJSnavwE29vBx1ejWB8dexhemqXz2dWKJbWaukbREefF3pRws3dfPn3cdNAcKUNhrQPGKntNL1rkMM6EKPuo
