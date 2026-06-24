@@ -306,15 +306,16 @@ def on_msg_failed(event):
 def new_message(event):
     global mqtt_client, account, rpc
     snapshot = event.message_snapshot
-    sender_addr = snapshot.sender.get_snapshot().get("addr", "")
-    
+    sender_snapshot = snapshot.sender.get_snapshot()
     admin_email = config.config.get("admin_email", "")
+    sender_addr = sender_snapshot.get("addr", "") or sender_snapshot.get("address", "")
     is_admin = bool(admin_email) and sender_addr.lower() == admin_email.lower()
-
+    
     text = (snapshot.text or "").strip()
     
     # ── Command Handler ──
     if text.startswith("/"):
+        print(f"DEBUG COMMAND: sender_addr={sender_addr}, admin_email={admin_email}, sender_snapshot={sender_snapshot}")
         parts = text.split()
         cmd = parts[0].lower()
         
