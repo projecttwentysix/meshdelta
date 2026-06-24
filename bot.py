@@ -330,7 +330,11 @@ def new_message(event):
             return
 
         # Admin Commands
-        if is_admin:
+        if cmd in ("/transports", "/addtransport", "/rmtransport", "/setprimary"):
+            if not is_admin:
+                snapshot.chat.send_message(text="❌ Only the bot administrator can use this command.")
+                return
+
             if cmd == "/transports":
                 try:
                     transports = rpc.list_transports(account.id)
