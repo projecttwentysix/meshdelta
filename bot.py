@@ -311,80 +311,94 @@ def new_message(event):
     admin_email = config.config.get("admin_email", "")
     is_admin = bool(admin_email) and sender_addr.lower() == admin_email.lower()
 
-    text = snapshot.text or ""
+    text = (snapshot.text or "").strip()
     
-    if is_admin and text.startswith("/"):
+    # ── Command Handler ──
+    if text.startswith("/"):
         parts = text.split()
         cmd = parts[0].lower()
-        if cmd == "/transports":
-            try:
-                transports = rpc.list_transports(account.id)
-                current_addr = rpc.get_config(account.id, "configured_addr") or rpc.get_config(account.id, "addr")
-                reply = "🔌 **Mail Relays (Transports)**\n\n"
-                for t in transports:
-                    addr = t.get('addr') if isinstance(t, dict) else getattr(t, 'addr', None)
-                    mark = "✅ (Primary)" if addr and addr.lower() == current_addr.lower() else "🔄 (Backup)"
-                    reply += f"{mark} `{addr}`\n"
-                snapshot.chat.send_message(text=reply)
-            except Exception as e:
-                snapshot.chat.send_message(text=f"❌ Failed to list transports: {e}")
-            return
-            
-        elif cmd == "/addtransport":
-            payload = text[len("/addtransport"):].strip()
-            if not payload:
-                snapshot.chat.send_message(text="Usage:\n/addtransport user@example.com password123")
-                return
-            try:
-                if payload.startswith("DCACCOUNT:"):
-                    rpc.add_transport_from_qr(account.id, payload)
-                else:
-                    creds = payload.split(None, 1)
-                    if len(creds) < 2:
-                        snapshot.chat.send_message(text="❌ Provide both address and password.")
-                        return
-                    rpc.add_or_update_transport(account.id, {"addr": creds[0], "password": creds[1]})
-                snapshot.chat.send_message(text="✅ Transport added.")
-            except Exception as e:
-                snapshot.chat.send_message(text=f"❌ Failed: {e}")
-            return
-            
-        elif cmd == "/rmtransport":
-            addr = text[len("/rmtransport"):].strip()
-            if not addr:
-                snapshot.chat.send_message(text="Usage: /rmtransport user@example.com")
-                return
-            try:
-                rpc.remove_transport(account.id, addr)
-                snapshot.chat.send_message(text=f"✅ Transport `{addr}` removed.")
-            except Exception as e:
-                snapshot.chat.send_message(text=f"❌ Failed: {e}")
+        
+        # Public Commands
+        if cmd == "/bridge":
+            channel_id = None
+            for c in config.chats:
+                if int(config.chats[c]) == snapshot.chat.id:
+                    channel_id = c
+            print("Received bridge command")
+            msg = snapshot.chat.send_message(text=f"This chat's id is {snapshot.chat.id} and meshtastic chat id is {channel_id}")
+            print(msg)
             return
 
-        elif cmd == "/setprimary":
-            addr = text[len("/setprimary"):].strip()
-            if not addr:
-                snapshot.chat.send_message(text="Usage: /setprimary user@example.com")
+        # Admin Commands
+        if is_admin:
+            if cmd == "/transports":
+                try:
+                    transports = rpc.list_transports(account.id)
+                    current_addr = rpc.get_config(account.id, "configured_addr") or rpc.get_config(account.id, "addr")
+                    reply = "🔌 **Mail Relays (Transports)**\n\n"
+                    for t in transports:
+                        addr = t.get('addr') if isinstance(t, dict) else getattr(t, 'addr', None)
+                        mark = "✅ (Primary)" if addr and addr.lower() == current_addr.lower() else "🔄 (Backup)"
+                        reply += f"{mark} `{addr}`\n"
+                    snapshot.chat.send_message(text=reply)
+                except Exception as e:
+                    snapshot.chat.send_message(text=f"❌ Failed to list transports: {e}")
                 return
-            try:
-                rpc.set_config(account.id, "configured_addr", addr)
-                snapshot.chat.send_message(text=f"✅ Primary set to `{addr}`.")
-            except Exception as e:
-                snapshot.chat.send_message(text=f"❌ Failed: {e}")
-            return
+                
+            elif cmd == "/addtransport":
+                payload = text[len("/addtransport"):].strip()
+                if not payload:
+                    snapshot.chat.send_message(text="Usage:\n/addtransport user@example.com password123")
+                    return
+                try:
+                    if payload.startswith("DCACCOUNT:"):
+                        rpc.add_transport_from_qr(account.id, payload)
+                    else:
+                        creds = payload.split(None, 1)
+                        if len(creds) < 2:
+                            snapshot.chat.send_message(text="❌ Provide both address and password.")
+                            return
+                        rpc.add_or_update_transport(account.id, {"addr": creds[0], "password": creds[1]})
+                    snapshot.chat.send_message(text="✅ Transport added.")
+                except Exception as e:
+                    snapshot.chat.send_message(text=f"❌ Failed: {e}")
+                return
+                
+            elif cmd == "/rmtransport":
+                addr = text[len("/rmtransport"):].strip()
+                if not addr:
+                    snapshot.chat.send_message(text="Usage: /rmtransport user@example.com")
+                    return
+                try:
+                    rpc.remove_transport(account.id, addr)
+                    snapshot.chat.send_message(text=f"✅ Transport `{addr}` removed.")
+                except Exception as e:
+                    snapshot.chat.send_message(text=f"❌ Failed: {e}")
+                return
 
+            elif cmd == "/setprimary":
+                addr = text[len("/setprimary"):].strip()
+                if not addr:
+                    snapshot.chat.send_message(text="Usage: /setprimary user@example.com")
+                    return
+                try:
+                    rpc.set_config(account.id, "configured_addr", addr)
+                    snapshot.chat.send_message(text=f"✅ Primary set to `{addr}`.")
+                except Exception as e:
+                    snapshot.chat.send_message(text=f"❌ Failed: {e}")
+                return
+        
+        # Ignore any other commands (do not bridge them)
+        return
+
+    # ── Bridging Logic ──
     channel_id = None
     for c in config.chats:
       if int(config.chats[c]) == snapshot.chat.id:
         channel_id = c
-    if snapshot.text == "/bridge":
-      print("Received bridge command")
-      msg = snapshot.chat.send_message(text=f"This chat's id is {snapshot.chat.id} and meshtastic chat id is {channel_id}")
-      print(msg)
-      return
-    sender_snapshot = snapshot.sender.get_snapshot()
     if not channel_id: return
-    if snapshot.text == "": return
+    if text == "": return
+    sender_snapshot = snapshot.sender.get_snapshot()
     message = MeshtasticTextMessage(
         f"{sender_snapshot['display_name']}: {snapshot.text}", config, channel_id
     )
