@@ -1,0 +1,42 @@
+name: e2e
+
+# The suite in tests/ drives the real bot.py against a real TLS MQTT broker and a faked
+# Delta Chat RPC server, so it needs no external service and belongs on every push.
+#
+# It runs on the self-hosted `warden` runner. Jobs there execute as user `ci` directly
+# on the host — no container around them — and strictly one at a time, so a job must not
+# assume it is alone on a machine it can safely dirty.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  # `pull_request` is deliberately NOT enabled. This repository is public, and a job runs
+  # as `ci` on warden with outbound access to the 10.10.0.0/24 LAN where the other
+  # containers live. Turn it on only together with real isolation for fork PRs.
+
+jobs:
+  e2e:
+    runs-on: warden
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: interpreter
+        run: python3 -V
+
+      - name: restore the dependency directory
+        # Best effort: if the cache is unavailable the next step simply downloads.
+        continue-on-error: true
+        uses: actions/cache@v4
+        with:
+          path: .pylibs
+          key: "meshdelta-pylibs-${{ hashFiles('tests/requirements-test.txt') }}"
+
+      - name: install test dependencies
+        # Always run pip rather than gating on a cache hit: a restored cache can be stale,
+        # and when everything is already present pip just re-resolves and says so — seconds,
+        # against the ~2 minutes the 63 MB download takes across a 12 mbit uplink.
+        run: python3 -m pip install --target .pylibs -r tests/requirements-test.txt
+
+      - name: end-to-end suite
+        run: bash tests/run.sh
