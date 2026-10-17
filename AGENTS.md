@@ -11,6 +11,7 @@ This document helps other code agents make changes safely and consistently in th
 - `bot.py`: MQTT <-> Meshtastic message handling, DeltaChat bot hooks, admin command handlers, and retry/failover logic.
 - `README.md`: High-level setup and operator commands.
 - `AGENTS.md`: This file.
+- `tests/`: End-to-end suite (see `tests/README.md`).
 
 ## Style & implementation rules
 1. **Make minimal changes**: avoid refactors unless required.
@@ -33,6 +34,9 @@ This document helps other code agents make changes safely and consistently in th
 
 ## How to run
 - Start: `python bot.py`
+- E2E tests: see `tests/README.md` (install deps with
+  `python3 -m pip install --target .pylibs -r tests/requirements-test.txt`,
+  then run `bash tests/run.sh`; ~40 s, no external services needed).
 
 ## Commands / features in scope
 Admin commands (through Delta Chat) implemented in `bot.py`:
@@ -46,7 +50,8 @@ When you get a task:
 1. **Read relevant files first** (at least `bot.py`, and `README.md` if configuration is involved).
 2. **Identify the exact code paths** affected (MQTT publish, MQTT subscribe parsing, DeltaChat `NewMessage`, or failover handler).
 3. **Implement the smallest correct change**.
-4. **Verify** by running the project’s tests or a quick sanity command if available. If no tests exist, run `python -m py_compile bot.py` or `python bot.py` only if appropriate for your environment.
+4. **Verify** by running the project’s tests. `bash tests/run.sh` covers the bridge
+   end to end; for a quick syntax check use `python -m py_compile bot.py`.
 5. **Summarize** what changed and what to test next.
 
 ## Notes for future improvements
