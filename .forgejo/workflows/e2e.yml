@@ -24,19 +24,23 @@ jobs:
       - name: interpreter
         run: python3 -V
 
-      - name: restore the dependency directory
-        # Best effort: if the cache is unavailable the next step simply downloads.
-        continue-on-error: true
-        uses: actions/cache@v4
-        with:
-          path: .pylibs
-          key: "meshdelta-pylibs-${{ hashFiles('tests/requirements-test.txt') }}"
-
       - name: install test dependencies
-        # Always run pip rather than gating on a cache hit: a restored cache can be stale,
-        # and when everything is already present pip just re-resolves and says so — seconds,
-        # against the ~2 minutes the 63 MB download takes across a 12 mbit uplink.
-        run: python3 -m pip install --target .pylibs -r tests/requirements-test.txt
+        # Installed OUTSIDE the checkout on purpose. `actions/checkout` runs `git clean`,
+        # so a .pylibs inside the repository is wiped on every run and the 63 MB would be
+        # re-downloaded across a 12 mbit uplink each time. tests/run.sh honours
+        # MESHDELTA_PYLIBS, so pointing it into ci's home makes the install incremental
+        # without any cache action.
+        #
+        # The first version of this file used `actions/cache@v4`. data.forgejo.org
+        # publishes no `v4` tag for that action (it has v5, v6 and v7), so the step could
+        # not resolve and, being marked `continue-on-error`, failed silently — the cache
+        # never existed. Check the tag exists before trusting an action.
+        env:
+          MESHDELTA_PYLIBS: /srv/ci/pylibs/meshdelta
+        run: |
+          python3 -m pip install --target "$MESHDELTA_PYLIBS" -r tests/requirements-test.txt
 
       - name: end-to-end suite
+        env:
+          MESHDELTA_PYLIBS: /srv/ci/pylibs/meshdelta
         run: bash tests/run.sh
