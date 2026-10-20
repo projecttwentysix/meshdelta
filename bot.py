@@ -375,7 +375,7 @@ def new_message(event):
                     snapshot.chat.send_message(text="Usage: /rmtransport user@example.com")
                     return
                 try:
-                    rpc.remove_transport(account.id, addr)
+                    rpc.delete_transport(account.id, addr)
                     snapshot.chat.send_message(text=f"✅ Transport `{addr}` removed.")
                 except Exception as e:
                     snapshot.chat.send_message(text=f"❌ Failed: {e}")
