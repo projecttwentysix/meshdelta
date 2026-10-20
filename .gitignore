@@ -1,4 +1,16 @@
 .pylibs/
+.venv/
+venv/
 __pycache__/
 *.py[cod]
 .pytest_cache/
+*.bak
+*.bak-*
+
+# Runtime state that lives next to bot.py on the deployed host, never committed:
+# the Delta Chat account database and keys, the MQTT/channel secrets and the
+# cached node names.
+accounts/
+mqtt.conf
+mqtt.conf.old
+nodes.json
