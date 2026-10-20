@@ -24,8 +24,10 @@ from __future__ import annotations
 
 import importlib.metadata
 import inspect
+import os
 import re
 import shutil
+import sys
 from pathlib import Path
 
 import pytest
@@ -62,6 +64,25 @@ RAW_RPC_CALLS = {
 _UNKNOWN_METHOD = re.compile(r"method\s+not\s+found|unknown\s+method", re.IGNORECASE)
 
 
+def _rpc_server_path():
+    """Locate the core: explicit override, then PATH, then next to this python.
+
+    ``.venv/bin/python -m pytest`` does not put ``.venv/bin`` on PATH, and the
+    binary installed by ``deltachat-rpc-server`` lives exactly there, so PATH
+    alone is not enough.
+    """
+    explicit = os.environ.get("DC_RPC_SERVER")
+    if explicit:
+        return explicit
+    found = shutil.which(SERVER_BINARY)
+    if found:
+        return found
+    sibling = Path(sys.executable).parent / SERVER_BINARY
+    if sibling.exists():
+        return str(sibling)
+    return None
+
+
 def _client():
     """Import the real client, skipping or failing if it is not the real one."""
     try:
@@ -83,14 +104,16 @@ def _client():
 def core(tmp_path_factory):
     dc_client = _client()
 
-    if shutil.which(SERVER_BINARY) is None:
+    server = _rpc_server_path()
+    if server is None:
         pytest.skip(
-            f"{SERVER_BINARY} not in PATH; install it pinned to the client "
-            f"version: pip install {CLIENT_PACKAGE}==X {SERVER_BINARY}==X"
+            f"{SERVER_BINARY} not found (PATH or next to {sys.executable}); "
+            f"install it pinned to the client version: "
+            f"pip install {CLIENT_PACKAGE}==X {SERVER_BINARY}==X"
         )
 
     accounts_dir = tmp_path_factory.mktemp("dc-accounts")
-    rpc = dc_client.Rpc(accounts_dir=str(accounts_dir))
+    rpc = dc_client.Rpc(accounts_dir=str(accounts_dir), rpc_server_path=server)
     rpc.start()  # blocks until the core answers get_system_info()
     try:
         deltachat = dc_client.DeltaChat(rpc)
