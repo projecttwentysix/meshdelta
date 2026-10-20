@@ -73,7 +73,7 @@ def test_admin_manages_transport_lifecycle(bot, dc):
     dc.incoming("/rmtransport new@example.com", addr=ADMIN_EMAIL, name="Admin")
     dc.wait_for(sent_with("removed"), timeout=20, since=mark)
     removed = dc.wait_for(
-        lambda e: e.get("type") == "rpc" and e.get("method") == "remove_transport",
+        lambda e: e.get("type") == "rpc" and e.get("method") == "delete_transport",
         timeout=10,
         since=mark,
     )

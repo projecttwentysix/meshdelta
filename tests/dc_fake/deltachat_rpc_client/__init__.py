@@ -225,9 +225,9 @@ class Rpc:
         self.add_or_update_transport(account_id, {"addr": "qr@example.com", "password": "qr"})
         _emit({"type": "rpc", "method": "add_transport_from_qr", "qr": qr})
 
-    def remove_transport(self, account_id, addr):
+    def delete_transport(self, account_id, addr):
         self.transports = [t for t in self.transports if t["addr"].lower() != str(addr).lower()]
-        _emit({"type": "rpc", "method": "remove_transport", "addr": addr})
+        _emit({"type": "rpc", "method": "delete_transport", "addr": addr})
 
     # -- messages ----------------------------------------------------------
     def get_message(self, account_id, msg_id):
