@@ -19,7 +19,13 @@ jobs:
   e2e:
     runs-on: warden
     steps:
-      - uses: actions/checkout@v4
+      # `actions/checkout@v4` is normally fetched from data.forgejo.org, which is
+      # unreachable from this LAN (2026-10-21: A 188.40.16.47, v4 and v6 both time
+      # out), so the runner never got past "workflow prepared". Naming the upstream
+      # repository explicitly makes the runner fetch it from github.com, which warden
+      # does reach. Revert to the short form when data.forgejo.org answers again —
+      # or set `default_actions_url` on the runner and keep both workflows short.
+      - uses: https://github.com/actions/checkout@v4
 
       - name: interpreter
         run: python3 -V
