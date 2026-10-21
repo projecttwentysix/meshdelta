@@ -31,6 +31,7 @@ Delta Chat side            bridge                         Meshtastic side
 | `test_e2e_bridge.py` | startup NODEINFO announcement; DC → MQTT (text + sender prefix); MQTT → DC (decryption + `nodes.json` sender names); unmapped chats; own-message filtering; blank messages |
 | `test_e2e_admin.py` | admin commands (`/transports`, `/addtransport`, `/rmtransport`, `/setprimary`), rejection of non-admins, commands disabled without `admin_email`, `/bridge`, unknown commands not bridged |
 | `test_e2e_resilience.py` | `MSG_FAILED` failover to a backup transport and restore, reconnection after a broker restart (regression test for #1) |
+| `test_e2e_multi_broker.py` | several brokers: per-broker announcements, routing a Delta Chat chat to its own broker, a message from the second broker landing in its chat, one packet heard twice bridged once, and an unreachable broker not blocking a healthy one |
 
 ## Requirements
 
@@ -68,7 +69,8 @@ tests/
 ├── dc_fake/deltachat_rpc_client # fake Delta Chat RPC client used by the bot process
 ├── test_e2e_bridge.py
 ├── test_e2e_admin.py
-└── test_e2e_resilience.py
+├── test_e2e_resilience.py
+└── test_e2e_multi_broker.py
 ```
 
 Useful fixtures:

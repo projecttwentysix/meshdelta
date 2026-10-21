@@ -7,9 +7,10 @@ from deltachat_rpc_client import Rpc, DeltaChat, EventType, events, Bot
 from contextlib import suppress
 import threading
 import logging
+import time
 import ssl
-from configparser import ConfigParser, NoSectionError
-from typing import Dict, TypedDict
+from configparser import ConfigParser
+from typing import Dict
 import base64
 import os
 from abc import ABC, abstractmethod
@@ -21,80 +22,142 @@ def xor_checksum(data: bytes) -> int:
     for char in data:
         checksum ^= char
     return checksum
-class ConfigSet(TypedDict):
-    host: str
-    port: int
-    username: str
-    password: str
-    root_topic: str
-    channel: str
-    userid: int
-    keys: Dict
-    chats: Dict
+DEFAULT_BROKER_NAME = "default"
 
-class MQTTConfig:
-    def __init__(self):
-        self.defaults()
-        self.load_config()
-        self.load_env()
+BROKER_DEFAULTS: Dict[str, object] = {
+    "host": "mqtt.meshtastic.org",
+    "port": 1883,
+    "username": "meshdev",
+    "password": "large4cats",
+    "root_topic": "msh/US",
+    "userid": 452664778,
+    "label": "",
+}
 
-    def defaults(self):
-        self.config: ConfigSet = {
-            "host": "mqtt.meshtastic.org",
-            "port": 1883,
-            "username": "meshdev",
-            "password": "large4cats",
-            "root_topic": "msh/US",
-            "userid": 452664778,
-            "admin_email": "",
-            "keys": {},
-            "chats": {}
-        }
 
-    def load_config(self):
-        config = ConfigParser()
-        with suppress(FileNotFoundError, NoSectionError):
-            config.read("mqtt.conf")
-            for key in self.config:
-                if key == "keys" or key == "chats": continue
-                value = config.get("mqtt", key)
-                if isinstance(self.config[key], int):
-                    value = int(value)
-                if value:
-                    self.config[key] = value
-                self.config['keys'] = config['keys']
-            for c in config['chats']:
-              self.config['chats'][c] = config.get("chats",c)
-    def load_env(self):
-        for key in self.config:
-            value = os.getenv(f"MQTT_{key.upper()}")
-            if value:
-                self.config[key] = value
+def _conf_value(values: Dict[str, str], key: str, fallback):
+    """Read one mqtt.conf value, treating an empty string as "not set"."""
+    value = values.get(key)
+    if value is None or str(value).strip() == "":
+        return fallback
+    return value
+
+
+def _env_name(name: str) -> str:
+    """Environment-variable-safe spelling of a broker name (`home-lab` -> `HOME_LAB`)."""
+    return "".join(char if char.isalnum() else "_" for char in name).upper()
+
+
+def _broker_names(parser: ConfigParser) -> list[str]:
+    """Broker names from `[general] brokers`, defaulting to the legacy single broker."""
+    if not parser.has_section("general"):
+        return [DEFAULT_BROKER_NAME]
+    raw = parser.get("general", "brokers", fallback="")
+    names = [part.strip() for part in raw.replace("\n", ",").split(",") if part.strip()]
+    return names or [DEFAULT_BROKER_NAME]
+
+
+def _section_for(parser: ConfigParser, kind: str, name: str) -> str | None:
+    """Find `[kind:name]`, falling back to the legacy unsuffixed section of the default broker."""
+    namespaced = f"{kind}:{name}"
+    if parser.has_section(namespaced):
+        return namespaced
+    if name == DEFAULT_BROKER_NAME and parser.has_section(kind):
+        return kind
+    return None
+
+
+def _broker_values(parser: ConfigParser, name: str) -> Dict[str, str] | None:
+    """Connection block of one broker, or None when it is not configured at all.
+
+    The legacy single-broker section is `[mqtt]`, so the fallback is spelled out
+    here instead of going through `_section_for`, whose legacy name equals its kind.
+    """
+    if parser.has_section(f"broker:{name}"):
+        return {key: value for key, value in parser.items(f"broker:{name}")}
+    if name == DEFAULT_BROKER_NAME and parser.has_section("mqtt"):
+        return {key: value for key, value in parser.items("mqtt")}
+    return None
+
+
+def _channel_keys(parser: ConfigParser, name: str) -> Dict[str, str]:
+    """Channel -> base64 key text for one broker (decoded later, by BrokerConfig)."""
+    section = _section_for(parser, "keys", name)
+    if section is None:
+        return {}
+    return {channel: value.strip() for channel, value in parser.items(section) if value.strip()}
+
+
+def _channel_chats(parser: ConfigParser, name: str) -> Dict[str, int]:
+    """Channel -> Delta Chat chat id for one broker."""
+    section = _section_for(parser, "chats", name)
+    if section is None:
+        return {}
+    chats: Dict[str, int] = {}
+    for channel, value in parser.items(section):
+        if not str(value).strip():
+            continue
+        try:
+            chats[channel] = int(value)
+        except (TypeError, ValueError):
+            print(f"mqtt.conf: chat id for channel '{channel}' is not a number: {value!r}")
+    return chats
+
+
+class BrokerConfig:
+    """One MQTT broker: where to connect, which topic root, who we are there, which channels.
+
+    Everything that used to live on MQTTConfig and depends on the server (host, port,
+    credentials, root topic, gateway id, channel keys, chat mapping) lives here now,
+    because two brokers cannot share any of it.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        values: Dict[str, str],
+        keys: Dict[str, str],
+        chats: Dict[str, int],
+    ) -> None:
+        self.name = name
+        self.host = str(_conf_value(values, "host", BROKER_DEFAULTS["host"]))
+        self.port = int(_conf_value(values, "port", BROKER_DEFAULTS["port"]))
+        self.username = str(_conf_value(values, "username", BROKER_DEFAULTS["username"]))
+        self.password = str(_conf_value(values, "password", BROKER_DEFAULTS["password"]))
+        self.root_topic = str(_conf_value(values, "root_topic", BROKER_DEFAULTS["root_topic"]))
+        self.userid_number = int(_conf_value(values, "userid", BROKER_DEFAULTS["userid"]))
+        self.label = str(_conf_value(values, "label", BROKER_DEFAULTS["label"]))
+        self.admin_email = str(_conf_value(values, "admin_email", ""))
+        self._keys = dict(keys)
+        self.chats = dict(chats)
+        self._decoded_keys: Dict[str, bytes] = {}
 
     @property
     def userid(self) -> str:
-        return "!%08x" % self.config["userid"]
+        return "!%08x" % self.userid_number
 
+    @property
+    def keys(self) -> Dict[str, bytes]:
+        """Channel key as bytes, decoded on first use."""
+        if len(self._decoded_keys) != len(self._keys):
+            self._decoded_keys = {
+                channel: base64.b64decode(value.encode("ascii"))
+                for channel, value in self._keys.items()
+            }
+        return self._decoded_keys
 
-    def publish_topic(self,channel) -> str:
-        return f"{self.config['root_topic']}/2/e/{channel}/{self.userid}"
+    def publish_topic(self, channel) -> str:
+        return f"{self.root_topic}/2/e/{channel}/{self.userid}"
 
-    def receive_topic(self,channel) -> str:
-        return f"{self.config['root_topic']}/2/e/{channel}/#"
+    def receive_topic(self, channel) -> str:
+        return f"{self.root_topic}/2/e/{channel}/#"
+
     @property
-    def common_topic(self):
-        return f"{self.config['root_topic']}/2/proto/#"
-    @property
-    def keys(self) -> Dict:
-      keys = {}
-      for c in self.config['keys']:
-        keys[c] = base64.b64decode(self.config['keys'][c].encode("ascii"))
-      return keys
-    @property
-    def chats(self) -> Dict:
-      return self.config['chats']
-    def encoded_channel(self,channel) -> int:
-        key = self.config["keys"][channel].replace("-", "+").replace("_", "/")
+    def common_topic(self) -> str:
+        return f"{self.root_topic}/2/proto/#"
+
+    def encoded_channel(self, channel) -> int:
+        key = self._keys[channel].replace("-", "+").replace("_", "/")
         key_bytes = base64.b64decode(key.encode("utf-8"))
         h_key = xor_checksum(key_bytes)
         h_name = xor_checksum(channel.encode("utf-8"))
@@ -103,18 +166,112 @@ class MQTTConfig:
     @property
     def aiomqtt_config(self) -> Dict[str, str | int]:
         return {
-            "hostname": self.config["host"],
-            "port": self.config["port"],
-            "username": self.config["username"],
-            "password": self.config["password"],
+            "hostname": self.host,
+            "port": self.port,
+            "username": self.username,
+            "password": self.password,
         }
+
+    def describe(self) -> str:
+        """One-line, log-safe summary: never includes the password."""
+        return (
+            f"{self.name} ({self.host}:{self.port}, root {self.root_topic}, "
+            f"{len(self._keys)} channel(s), {len(self.chats)} chat(s))"
+        )
+
+
+class MQTTConfig:
+    """Every broker from `mqtt.conf`, plus the chat routing table derived from them."""
+
+    def __init__(self):
+        self.brokers: Dict[str, BrokerConfig] = {}
+        self.general: Dict[str, str] = {}
+        self.load_config()
+        self.load_env()
+        self.chat_routes: Dict[int, tuple[str, str]] = self._build_chat_routes()
+        self.admin_email = self.general.get("admin_email") or self.default.admin_email
+
+    @property
+    def default(self) -> BrokerConfig:
+        """The legacy `[mqtt]` broker, or the first configured one."""
+        if DEFAULT_BROKER_NAME in self.brokers:
+            return self.brokers[DEFAULT_BROKER_NAME]
+        return next(iter(self.brokers.values()))
+
+    def _build_chat_routes(self) -> Dict[int, tuple[str, str]]:
+        """Delta Chat chat id -> (broker name, channel).
+
+        Chat ids are unique per account, so one flat table is enough: a channel name
+        may repeat across brokers, a chat id may not.
+        """
+        routes: Dict[int, tuple[str, str]] = {}
+        for broker in self.brokers.values():
+            for channel, chat_id in broker.chats.items():
+                if chat_id in routes:
+                    other_broker, other_channel = routes[chat_id]
+                    print(
+                        f"mqtt.conf: chat {chat_id} is mapped twice "
+                        f"({other_broker}/{other_channel} and {broker.name}/{channel}); keeping the first"
+                    )
+                    continue
+                routes[chat_id] = (broker.name, channel)
+        return routes
+
+    def load_config(self):
+        """Parse `mqtt.conf`; a missing file means one broker with default settings."""
+        parser = ConfigParser()
+        with suppress(FileNotFoundError):
+            parser.read("mqtt.conf")
+        if parser.has_section("general"):
+            self.general = {key: value for key, value in parser.items("general")}
+        for name in _broker_names(parser):
+            values = _broker_values(parser, name)
+            if values is None:
+                print(f"mqtt.conf: broker '{name}' is listed but has no [broker:{name}] section; skipping")
+                continue
+            self.brokers[name] = BrokerConfig(
+                name,
+                values,
+                _channel_keys(parser, name),
+                _channel_chats(parser, name),
+            )
+        if not self.brokers:
+            self.brokers[DEFAULT_BROKER_NAME] = BrokerConfig(DEFAULT_BROKER_NAME, {}, {}, {})
+
+    def load_env(self):
+        """Environment overrides: `MQTT_HOST` for the legacy broker, `MQTT_<NAME>_HOST` for others."""
+        casts = {
+            "host": str,
+            "port": int,
+            "username": str,
+            "password": str,
+            "root_topic": str,
+            "userid": int,
+            "label": str,
+            "admin_email": str,
+        }
+        for name, broker in self.brokers.items():
+            prefix = "MQTT_" if name == DEFAULT_BROKER_NAME else f"MQTT_{_env_name(name)}_"
+            for key, cast in casts.items():
+                raw = os.getenv(prefix + key.upper())
+                if raw is None or raw.strip() == "":
+                    continue
+                try:
+                    value = cast(raw)
+                except ValueError:
+                    print(f"environment: {prefix + key.upper()} is not a valid {cast.__name__}: {raw!r}")
+                    continue
+                if key == "userid":
+                    broker.userid_number = value
+                else:
+                    setattr(broker, key, value)
 
 
 class MeshtasticMessage(ABC):
     type: portnums_pb2.PortNum.ValueType
 
     @abstractmethod
-    def __init__(self, payload: bytes, config: MQTTConfig, channel_id):
+    def __init__(self, payload: bytes, config: BrokerConfig, channel_id):
         self.config = config
         self.message_id = self.generate_message_id()
         self.payload = payload
@@ -141,7 +298,7 @@ class MeshtasticMessage(ABC):
         packet = mesh_pb2.MeshPacket()
         packet.id = self.message_id
         setattr(
-            packet, "from", self.config.config["userid"]
+            packet, "from", self.config.userid_number
         )
         packet.to = BROADCAST_NUM
         packet.want_ack = False
@@ -163,7 +320,7 @@ class MeshtasticMessage(ABC):
 
 
 class MeshtasticTextMessage(MeshtasticMessage):
-    def __init__(self, payload: str | None = None, config: MQTTConfig | None = None, channel_id = None):
+    def __init__(self, payload: str | None = None, config: BrokerConfig | None = None, channel_id = None):
         self.type = portnums_pb2.TEXT_MESSAGE_APP
         if payload is not None or config is not None:
             super().__init__(payload.encode("utf-8"), config, channel_id)
@@ -176,11 +333,12 @@ class MeshtasticTextMessage(MeshtasticMessage):
         return obj
 
 hooks = events.HookCollection()
-mqtt_client = None
 account = None
 rpc = None
 
 config = MQTTConfig()
+nodes: Dict[str, str] = {}
+broker_runtimes: Dict[str, "BrokerRuntime"] = {}
 _message_failover_attempts = {}
 
 
@@ -304,10 +462,10 @@ def on_msg_failed(event):
 
 @hooks.on(events.NewMessage)
 def new_message(event):
-    global mqtt_client, account, rpc
+    global account, rpc
     snapshot = event.message_snapshot
     sender_snapshot = snapshot.sender.get_snapshot()
-    admin_email = config.config.get("admin_email", "")
+    admin_email = config.admin_email
     sender_addr = sender_snapshot.get("addr", "") or sender_snapshot.get("address", "")
     is_admin = bool(admin_email) and sender_addr.lower() == admin_email.lower()
     
@@ -321,13 +479,18 @@ def new_message(event):
         
         # Public Commands
         if cmd == "/bridge":
-            channel_id = None
-            for c in config.chats:
-                if int(config.chats[c]) == snapshot.chat.id:
-                    channel_id = c
+            route = config.chat_routes.get(snapshot.chat.id)
             print("Received bridge command")
-            msg = snapshot.chat.send_message(text=f"This chat's id is {snapshot.chat.id} and meshtastic chat id is {channel_id}")
-            print(msg)
+            if route is None:
+                snapshot.chat.send_message(
+                    text=f"This chat's id is {snapshot.chat.id} and it is not bridged to any channel"
+                )
+                return
+            broker_name, channel_id = route
+            suffix = f" on broker {broker_name}" if len(config.brokers) > 1 else ""
+            snapshot.chat.send_message(
+                text=f"This chat's id is {snapshot.chat.id} and meshtastic chat id is {channel_id}{suffix}"
+            )
             return
 
         # Admin Commands
@@ -397,21 +560,26 @@ def new_message(event):
         return
 
     # ── Bridging Logic ──
-    channel_id = None
-    for c in config.chats:
-      if int(config.chats[c]) == snapshot.chat.id:
-        channel_id = c
-    if not channel_id: return
-    if text == "": return
+    if text == "":
+        return
+    route = config.chat_routes.get(snapshot.chat.id)
+    if route is None:
+        return
+    broker_name, channel_id = route
+    runtime = broker_runtimes.get(broker_name)
+    if runtime is None:
+        print(f"No runtime for broker {broker_name}; dropping message for chat {snapshot.chat.id}")
+        return
     sender_snapshot = snapshot.sender.get_snapshot()
+    broker = runtime.broker
     message = MeshtasticTextMessage(
-        f"{sender_snapshot['display_name']}: {snapshot.text}", config, channel_id
+        f"{sender_snapshot['display_name']}: {snapshot.text}", broker, channel_id
     )
-    asyncio.run(mqtt_client.publish(config.publish_topic(channel_id), bytes(message)))
+    runtime.publish(broker.publish_topic(channel_id), bytes(message))
 
 
 class MeshtasticNodeInfoMessage(MeshtasticMessage):
-    def __init__(self, payload: str | None = None, config: MQTTConfig | None = None, channel_id = None):
+    def __init__(self, payload: str | None = None, config: BrokerConfig | None = None, channel_id = None):
         self.type = portnums_pb2.NODEINFO_APP
         if payload is not None or config is not None:
             super().__init__(payload.encode("utf8"), config)
@@ -427,7 +595,7 @@ class MeshtasticNodeInfoMessage(MeshtasticMessage):
         return obj
 
 class MeshtasticMessageParser:
-    def __init__(self, config: MQTTConfig):
+    def __init__(self, config: BrokerConfig):
         self.config = config
 
     def parse_message(self, message: bytes) -> MeshtasticMessage | None:
@@ -446,7 +614,7 @@ class MeshtasticMessageParser:
             return None
 
 
-        if getattr(service_envelope.packet, "from") == self.config.config["userid"]:
+        if getattr(service_envelope.packet, "from") == self.config.userid_number:
             print(f"Ignoring message from self")
             return None
 
@@ -489,84 +657,206 @@ class MeshtasticMessageParser:
 
 
 class MyNodeInfo(MeshtasticMessage):
-    def __init__(self, config: MQTTConfig, channel_id):
+    def __init__(self, config: BrokerConfig, channel_id):
         self.type = portnums_pb2.NODEINFO_APP
         payload = mesh_pb2.User()
         payload.id = config.userid
         payload.short_name = "MAIL"
-        payload.long_name = f"Project26 Mail"
+        payload.long_name = node_label(config)
         payload.hw_model = mesh_pb2.HardwareModel.PRIVATE_HW
         payload.is_unmessagable = True
         super().__init__(payload.SerializeToString(), config, channel_id)
 
-async def subscribe_and_initial_publish(client, config):
-    print(f"Subscribing to common topic {config.common_topic}")
-    await client.subscribe(config.common_topic)
-    for c in config.keys:
-        topic = config.receive_topic(c)
-        print(f"Subscribing to {c} {topic}")
+
+def node_label(broker: BrokerConfig) -> str:
+    """Long name we announce on this broker, so nodes can tell the bridges apart."""
+    if broker.label:
+        return broker.label
+    if broker.name == DEFAULT_BROKER_NAME:
+        return "Project26 Mail"
+    return f"Project26 Mail ({broker.name})"
+
+
+class RecentPackets:
+    """Remembers recently bridged packets so several brokers cannot duplicate them.
+
+    A Meshtastic packet is relayed by every gateway that hears it, so the same
+    `(from, id)` can arrive on two brokers seconds apart. This collapses those
+    copies before they reach Delta Chat.
+    """
+
+    def __init__(self, ttl_seconds: float = 300.0, limit: int = 4096):
+        self.ttl = ttl_seconds
+        self.limit = limit
+        self._seen: Dict[tuple[int, int], float] = {}
+        self._last_prune = 0.0
+
+    def first_seen(self, from_id: int, packet_id: int) -> bool:
+        """True the first time this packet is handled, False for any repeat."""
+        now = time.monotonic()
+        if now - self._last_prune > 30:
+            self._prune(now)
+            self._last_prune = now
+        key = (from_id, packet_id)
+        if key in self._seen:
+            return False
+        self._seen[key] = now
+        if len(self._seen) > self.limit:
+            self._prune(now, force=True)
+        return True
+
+    def _prune(self, now: float, force: bool = False) -> None:
+        for key in [key for key, stamp in self._seen.items() if now - stamp > self.ttl]:
+            del self._seen[key]
+        if force and len(self._seen) > self.limit:
+            oldest = sorted(self._seen.items(), key=lambda item: item[1])
+            for key, _ in oldest[: len(self._seen) - self.limit]:
+                del self._seen[key]
+
+
+class BrokerRuntime:
+    """One broker's live connection: its own reconnect loop, and the publish path.
+
+    Every broker runs as its own task, so a broker that is down or flapping costs
+    the others nothing.
+    """
+
+    def __init__(self, broker: BrokerConfig):
+        self.broker = broker
+        self.client: aiomqtt.Client | None = None
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.connected = False
+
+    def publish(self, topic: str, payload: bytes) -> bool:
+        """Publish from the Delta Chat thread; False when this broker is not connected.
+
+        The previous code called `asyncio.run()` for every outgoing message, which
+        wraps the client in a brand-new event loop while it is owned by another one.
+        That only works while nothing else is in flight.
+        """
+        client = self.client
+        loop = self.loop
+        if not self.connected or client is None or loop is None:
+            print(f"MQTT {self.broker.name}: not connected, dropping message for {topic}")
+            return False
+        try:
+            pending = asyncio.run_coroutine_threadsafe(client.publish(topic, payload), loop)
+            pending.result(timeout=15)
+            return True
+        except Exception as error:
+            print(f"MQTT {self.broker.name}: publish failed: {error}")
+            return False
+
+    async def run(self, seen: RecentPackets) -> None:
+        broker = self.broker
+        self.loop = asyncio.get_running_loop()
+        while True:
+            try:
+                async with aiomqtt.Client(
+                    **broker.aiomqtt_config, tls_context=ssl.create_default_context()
+                ) as client:
+                    print(f"MQTT {broker.describe()}: connected")
+                    self.client = client
+                    self.connected = True
+                    await subscribe_and_initial_publish(client, broker)
+                    async for message in client.messages:
+                        handle_incoming(broker, message.payload, seen)
+            except asyncio.CancelledError:
+                raise
+            except aiomqtt.exceptions.MqttCodeError as error:
+                print(f"MQTT {broker.name}: {error}; reconnecting in 5 seconds")
+            except Exception as error:
+                print(f"MQTT {broker.name}: unexpected error: {error}; reconnecting in 5 seconds")
+            finally:
+                self.connected = False
+                self.client = None
+            await asyncio.sleep(5)
+
+
+def handle_incoming(broker: BrokerConfig, payload: bytes, seen: RecentPackets) -> None:
+    """Turn one MQTT message into a Delta Chat post, if this broker maps its channel."""
+    envelope = mqtt_pb2.ServiceEnvelope()
+    try:
+        envelope.ParseFromString(payload)
+    except Exception:
+        print(f"MQTT {broker.name}: payload is not a ServiceEnvelope; ignoring")
+        return
+    packet = envelope.packet
+    sender = getattr(packet, "from")
+    if sender == broker.userid_number:
+        return
+    if not seen.first_seen(sender, packet.id):
+        print(f"MQTT {broker.name}: duplicate packet {sender}/{packet.id}; ignoring")
+        return
+
+    parsed = MeshtasticMessageParser(broker).parse_message(payload)
+    if isinstance(parsed, MeshtasticTextMessage):
+        chat_id = broker.chats.get(envelope.channel_id)
+        if chat_id is None:
+            return
+        sender_name = nodes.get("!%08x" % sender, "%08x" % sender)
+        account.get_chat_by_id(chat_id).send_message(
+            text=parsed.text, override_sender_name=sender_name
+        )
+    elif isinstance(parsed, MeshtasticNodeInfoMessage):
+        update_nodes(parsed.id, parsed.long_name)
+        print(
+            f"Found new node {parsed.long_name} ({parsed.short_name}) with id {parsed.id} via {broker.name}"
+        )
+
+
+def load_nodes() -> None:
+    """Read the sender-name cache; a missing or corrupt file simply starts empty."""
+    try:
+        with open("nodes.json", "r") as handle:
+            loaded = json.load(handle)
+        if isinstance(loaded, dict):
+            nodes.update(loaded)
+    except Exception:
+        pass
+
+
+def update_nodes(node_id: str, long_name: str) -> None:
+    """Remember a node name and persist the map without ever leaving a half-written file."""
+    nodes[node_id] = long_name
+    temporary = "nodes.json.tmp"
+    with open(temporary, "w") as handle:
+        json.dump(nodes, handle)
+    os.replace(temporary, "nodes.json")
+
+
+async def subscribe_and_initial_publish(client, broker: BrokerConfig) -> None:
+    print(f"MQTT {broker.name}: subscribing to common topic {broker.common_topic}")
+    await client.subscribe(broker.common_topic)
+    for c in broker.keys:
+        topic = broker.receive_topic(c)
+        print(f"MQTT {broker.name}: subscribing to {c} {topic}")
         await client.subscribe(topic)
-        message = MyNodeInfo(config, c)
-        await client.publish(config.publish_topic(c), bytes(message))
+        message = MyNodeInfo(broker, c)
+        await client.publish(broker.publish_topic(c), bytes(message))
+
 
 async def main():
-    nodes = {}
-    try:
-      with open("nodes.json",'r') as f: nodes = json.load(f)
-    except:
-      nodes = {}
-    global mqtt_client, account, rpc
+    load_nodes()
+    global account, rpc
     rpc = Rpc()
     rpc.start()
     deltachat = DeltaChat(rpc)
     accounts = deltachat.get_all_accounts()
     account = accounts[0]
-    chat = account.get_chat_by_id(13)
     bot = Bot(account, hooks)
-    t = threading.Thread(target=bot.run_forever)
-    bot_started = False
-    while True:
-      try:
-        async with aiomqtt.Client(
-          **config.aiomqtt_config, tls_context=ssl.create_default_context()
-        ) as client:
-          print("Connected to mqtt")
-          mqtt_client = client
-          print("Starting bot thread")
-          if not bot_started:
-            bot_started = True
-            t.start()
-          await subscribe_and_initial_publish(client,config)
-          parser = MeshtasticMessageParser(config)
-          async for message in client.messages:
-            print("Parsing message")
-            parsed_message = parser.parse_message(message.payload)
-            envelope = mqtt_pb2.ServiceEnvelope()
-            envelope.ParseFromString(message.payload)
-            sender = getattr(envelope.packet, "from")
-            if isinstance(parsed_message, MeshtasticTextMessage):
-                print(f"Received text message: {parsed_message.text}")
-                if not (envelope.channel_id in config.chats): continue
-                print(nodes)
-                print("!%08x" % sender)
-                sender_name = nodes.get("!%08x" % sender,"%08x" % sender)
-                account.get_chat_by_id(int(config.chats[envelope.channel_id])).send_message(
-                        text=parsed_message.text, override_sender_name=sender_name
-                    )
-            elif isinstance(parsed_message, MeshtasticNodeInfoMessage):
-                nodes[parsed_message.id] = parsed_message.long_name
-                with open("nodes.json",'w') as f: json.dump(nodes,f)
-                print(
-                    f"Found new node {parsed_message.long_name} ({parsed_message.short_name}) with id {parsed_message.id}"
-                )
-            else:
-               print("Parser returned none")
-      except aiomqtt.exceptions.MqttCodeError as e:
-        print(f"MQTT Error: {e}. Reconnecting in 5 seconds...")
-        mqtt_client = None
-        await asyncio.sleep(5)
-      except Exception as e:
-        print(f"Unexcepted error: {e}")
-        await asyncio.sleep(5)
+    threading.Thread(target=bot.run_forever, daemon=True).start()
+
+    for name, broker in config.brokers.items():
+        print(f"Broker {name}: {broker.describe()}")
+        broker_runtimes[name] = BrokerRuntime(broker)
+    if len(config.brokers) > 1:
+        for chat_id, (broker_name, channel) in config.chat_routes.items():
+            print(f"Chat {chat_id} <-> {broker_name}/{channel}")
+
+    seen = RecentPackets()
+    await asyncio.gather(*(runtime.run(seen) for runtime in broker_runtimes.values()))
+
+
 if __name__ == "__main__":
     asyncio.run(main())

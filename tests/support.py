@@ -41,7 +41,8 @@ ADMIN_EMAIL = "admin@example.com"
 ROOT_TOPIC = "msh/US"
 
 # Meshtastic default channel key; also what tests/README tells operators to use.
-KEY = base64.b64decode("1PG7OiApB1nwvP+rz05pAQ==")
+KEY_B64 = "1PG7OiApB1nwvP+rz05pAQ=="
+KEY = base64.b64decode(KEY_B64)
 KEYS = {CHANNEL: KEY}
 
 
@@ -601,6 +602,42 @@ admin_email = {admin_email}
 """
 
 
+def bot_config_multi(brokers: list[dict], *, admin_email: str = ADMIN_EMAIL) -> str:
+    """Config with several `[broker:<name>]` sections.
+
+    Each broker dict: name, port, channel, chat_id, and optionally root_topic,
+    userid, key (base64 text), label.
+    """
+    lines = [
+        "[general]",
+        f"admin_email = {admin_email}",
+        "brokers = " + ", ".join(broker["name"] for broker in brokers),
+        "",
+    ]
+    for broker in brokers:
+        lines += [
+            f"[broker:{broker['name']}]",
+            "host = localhost",
+            f"port = {broker['port']}",
+            "username = test",
+            "password = test",
+            f"root_topic = {broker.get('root_topic', ROOT_TOPIC)}",
+            f"userid = {broker.get('userid', BOT_USERID)}",
+        ]
+        if broker.get("label"):
+            lines.append(f"label = {broker['label']}")
+        lines += [
+            "",
+            f"[keys:{broker['name']}]",
+            f"{broker['channel']} = {broker.get('key', KEY_B64)}",
+            "",
+            f"[chats:{broker['name']}]",
+            f"{broker['channel']} = {broker['chat_id']}",
+            "",
+        ]
+    return "\n".join(lines)
+
+
 def spawn_bot(
     *,
     port: int,
@@ -611,9 +648,14 @@ def spawn_bot(
     nodes: dict[str, str] | None = None,
     chats: dict[str, int] | None = None,
     label: str = "bot",
+    brokers: list[dict] | None = None,
 ) -> BotProcess:
     workdir.mkdir(parents=True, exist_ok=True)
-    (workdir / "mqtt.conf").write_text(bot_config(port, admin_email=admin_email, chats=chats), encoding="utf-8")
+    if brokers is None:
+        config_text = bot_config(port, admin_email=admin_email, chats=chats)
+    else:
+        config_text = bot_config_multi(brokers, admin_email=admin_email)
+    (workdir / "mqtt.conf").write_text(config_text, encoding="utf-8")
     if nodes is not None:
         (workdir / "nodes.json").write_text(json.dumps(nodes), encoding="utf-8")
 
