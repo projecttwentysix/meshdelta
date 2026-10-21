@@ -5,8 +5,8 @@ Meshdelta is a WIP Meshtastic<->Delta Chat bridge
 # How to setup
 ## Requirements
 1. Python
-2. [meshage](https://pypi.org/project/meshage/)
-3. [deltachat-rpc-client](https://pypi.org/project/deltachat-rpc-client/)
+
+2. [deltachat-rpc-client](https://pypi.org/project/deltachat-rpc-client/)
 
 ## Configuration
 1. Create `mqtt.conf` and specify your values; one broker is enough for most setups
