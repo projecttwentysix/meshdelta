@@ -17,12 +17,47 @@ from abc import ABC, abstractmethod
 from meshtastic import BROADCAST_NUM
 import random
 import json
+
+# Meshtastic firmware drops or cuts text that does not fit one packet; 227 bytes is
+# the byte budget per message. It is bytes, not characters (Cyrillic is 2 bytes per
+# letter, an emoji is 4), so the truncation below works on bytes.
+DEFAULT_MAX_TEXT_BYTES = 227
+TRUNCATION_MARKER = "…"
+
+# Firmware rejects phone-originated sends that are closer than ~2 seconds, so pace
+# the outbound queue a little above that.
+DEFAULT_MESSAGE_DELAY_SECONDS = 2.2
+RECONNECT_INITIAL_SECONDS = 5.0
+RECONNECT_MAX_SECONDS = 300.0
+
+
 def xor_checksum(data: bytes) -> int:
     checksum: int = 0
     for char in data:
         checksum ^= char
     return checksum
+
+
+def fit_utf8(text: str, limit: int = DEFAULT_MAX_TEXT_BYTES) -> str:
+    """Cut `text` to at most `limit` UTF-8 bytes, ending with a marker.
+
+    Meshtastic carries the text in one packet, so a message that is too long is
+    simply lost (or silently shortened by the receiver). Count bytes rather than
+    characters: a Cyrillic letter is two bytes, an emoji is four, so a naive
+    `text[:limit]` still overflows. Decoding with `errors="ignore"` drops a
+    half-cut code point instead of raising.
+    """
+    if limit <= 0:
+        return ""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= limit:
+        return text
+    budget = limit - len(TRUNCATION_MARKER.encode("utf-8"))
+    if budget <= 0:
+        return TRUNCATION_MARKER.encode("utf-8")[:limit].decode("utf-8", "ignore")
+    return encoded[:budget].decode("utf-8", "ignore") + TRUNCATION_MARKER
 DEFAULT_BROKER_NAME = "default"
+
 
 BROKER_DEFAULTS: Dict[str, object] = {
     "host": "mqtt.meshtastic.org",
@@ -128,6 +163,10 @@ class BrokerConfig:
         self.userid_number = int(_conf_value(values, "userid", BROKER_DEFAULTS["userid"]))
         self.label = str(_conf_value(values, "label", BROKER_DEFAULTS["label"]))
         self.admin_email = str(_conf_value(values, "admin_email", ""))
+        self.max_text_bytes = int(_conf_value(values, "max_text_bytes", DEFAULT_MAX_TEXT_BYTES))
+        self.message_delay_seconds = float(
+            _conf_value(values, "message_delay_seconds", DEFAULT_MESSAGE_DELAY_SECONDS)
+        )
         self._keys = dict(keys)
         self.chats = dict(chats)
         self._decoded_keys: Dict[str, bytes] = {}
@@ -249,6 +288,8 @@ class MQTTConfig:
             "userid": int,
             "label": str,
             "admin_email": str,
+            "max_text_bytes": int,
+            "message_delay_seconds": float,
         }
         for name, broker in self.brokers.items():
             prefix = "MQTT_" if name == DEFAULT_BROKER_NAME else f"MQTT_{_env_name(name)}_"
@@ -451,7 +492,9 @@ def new_message(event):
     sender_snapshot = snapshot.sender.get_snapshot()
     broker = runtime.broker
     message = MeshtasticTextMessage(
-        f"{sender_snapshot['display_name']}: {snapshot.text}", broker, channel_id
+        fit_utf8(f"{sender_snapshot['display_name']}: {snapshot.text}", broker.max_text_bytes),
+        broker,
+        channel_id,
     )
     runtime.publish(broker.publish_topic(channel_id), bytes(message))
 
@@ -604,6 +647,8 @@ class BrokerRuntime:
         self.client: aiomqtt.Client | None = None
         self.loop: asyncio.AbstractEventLoop | None = None
         self.connected = False
+        self._publish_lock = threading.Lock()
+        self._last_publish = 0.0
 
     def publish(self, topic: str, payload: bytes) -> bool:
         """Publish from the Delta Chat thread; False when this broker is not connected.
@@ -617,17 +662,27 @@ class BrokerRuntime:
         if not self.connected or client is None or loop is None:
             print(f"MQTT {self.broker.name}: not connected, dropping message for {topic}")
             return False
-        try:
-            pending = asyncio.run_coroutine_threadsafe(client.publish(topic, payload), loop)
-            pending.result(timeout=15)
-            return True
-        except Exception as error:
-            print(f"MQTT {self.broker.name}: publish failed: {error}")
-            return False
+
+        with self._publish_lock:
+            delay = self.broker.message_delay_seconds
+            if delay > 0:
+                wait = delay - (time.monotonic() - self._last_publish)
+                if wait > 0:
+                    time.sleep(wait)
+            try:
+                pending = asyncio.run_coroutine_threadsafe(client.publish(topic, payload), loop)
+                pending.result(timeout=15)
+                return True
+            except Exception as error:
+                print(f"MQTT {self.broker.name}: publish failed: {error}")
+                return False
+            finally:
+                self._last_publish = time.monotonic()
 
     async def run(self, seen: RecentPackets) -> None:
         broker = self.broker
         self.loop = asyncio.get_running_loop()
+        backoff = RECONNECT_INITIAL_SECONDS
         while True:
             try:
                 async with aiomqtt.Client(
@@ -636,19 +691,21 @@ class BrokerRuntime:
                     print(f"MQTT {broker.describe()}: connected")
                     self.client = client
                     self.connected = True
+                    backoff = RECONNECT_INITIAL_SECONDS
                     await subscribe_and_initial_publish(client, broker)
                     async for message in client.messages:
                         handle_incoming(broker, message.payload, seen)
             except asyncio.CancelledError:
                 raise
             except aiomqtt.exceptions.MqttCodeError as error:
-                print(f"MQTT {broker.name}: {error}; reconnecting in 5 seconds")
+                print(f"MQTT {broker.name}: {error}; reconnecting in {backoff:.0f} seconds")
             except Exception as error:
-                print(f"MQTT {broker.name}: unexpected error: {error}; reconnecting in 5 seconds")
+                print(f"MQTT {broker.name}: unexpected error: {error}; reconnecting in {backoff:.0f} seconds")
             finally:
                 self.connected = False
                 self.client = None
-            await asyncio.sleep(5)
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, RECONNECT_MAX_SECONDS)
 
 
 def handle_incoming(broker: BrokerConfig, payload: bytes, seen: RecentPackets) -> None:

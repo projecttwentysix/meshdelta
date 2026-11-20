@@ -91,7 +91,15 @@ Rules of the multi-broker form:
   id)` pairs for five minutes, because Meshtastic relays the same packet to every
   gateway that hears it.
 * Brokers are independent: one being unreachable or reconnecting does not stop the
-  others, and the bot keeps serving Delta Chat either way.
+  others, and the bot keeps serving Delta Chat either way. A broker reconnects with
+  exponential backoff (5 s doubling to 5 minutes) instead of hammering the server
+  every five seconds.
+* `max_text_bytes` (default **227**) is the per-message budget for the radio. The
+  text is cut by **UTF-8 bytes**, not characters — a Cyrillic letter is two bytes —
+  and ends with `…` when it did not fit. Without it a long Delta Chat message would
+  be dropped or silently truncated by the receiver.
+* `message_delay_seconds` (default **2.2**) paces outgoing radio messages: firmware
+  rejects sends that are closer than ~2 seconds with `RATE_LIMIT_EXCEEDED`.
 
 # What is missing
 1. Something other?

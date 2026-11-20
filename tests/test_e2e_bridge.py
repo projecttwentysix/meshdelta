@@ -114,3 +114,27 @@ def test_blank_delta_chat_message_is_not_published(bot, probe, dc):
     mark = probe.mark()
     dc.incoming("   ")
     probe.expect_none(lambda m: m.topic.endswith(f"/2/e/{CHANNEL}/{BOT_USERID_STR}"), timeout=2, since=mark)
+
+
+def test_long_message_is_cut_to_the_radio_budget(bot, probe, dc):
+    """A long Delta Chat message has to fit one Meshtastic packet.
+
+    The text is cut by bytes, not characters: the 400 Cyrillic letters below are
+    800 bytes, and a naive character slice would still overflow the packet.
+    """
+    dc.incoming("я" * 400, addr="alice@example.com", name="Alice")
+
+    def is_truncated_text(message):
+        if not message.topic.endswith(f"/2/e/{CHANNEL}/{BOT_USERID_STR}"):
+            return False
+        try:
+            text = decode_envelope(message.payload).get("text") or ""
+        except Exception:
+            return False
+        return text.startswith("Alice: ")
+
+    message = probe.wait_for(is_truncated_text, timeout=25, description="truncated outgoing text")
+    text = decode_envelope(message.payload)["text"]
+    assert text.startswith("Alice: ")
+    assert text.endswith("…")
+    assert len(text.encode("utf-8")) <= 227
