@@ -100,6 +100,30 @@ Rules of the multi-broker form:
   be dropped or silently truncated by the receiver.
 * `message_delay_seconds` (default **2.2**) paces outgoing radio messages: firmware
   rejects sends that are closer than ~2 seconds with `RATE_LIMIT_EXCEEDED`.
+* `outbound_mode = listen_only` makes the broker receive-only: messages still flow
+  from the mesh into Delta Chat, but nothing is published to the radio. Useful while
+  testing a new broker, or when a node must not transmit.
+* `backlog_suppress_seconds` (default **60**) drops the burst a broker replays right
+  after a reconnect: for the first 15 seconds after connecting, packets whose
+  `rx_time` is older than the threshold are ignored. Packets without `rx_time` are
+  never dropped on a guess.
+
+## Checking a config
+
+```sh
+python bot.py --check
+```
+
+Validates `mqtt.conf` without touching the network: channel keys decode and are 16 or
+32 bytes, every mapped chat has a key, the `userid` fits a 32-bit node number, and the
+resolved `chat <-> broker/channel` routes are printed. Exit code 1 means a problem was
+found, and the list says which.
+
+## De-duplication across restarts
+
+Packets are remembered for five minutes in `seen.sqlite3` next to `nodes.json`, so a
+restart inside that window does not deliver a message twice. The file is safe to
+delete while the bot is stopped.
 
 # What is missing
 1. Something other?

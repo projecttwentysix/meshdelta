@@ -1,4 +1,7 @@
+import argparse
 import asyncio
+import sqlite3
+import sys
 import aiomqtt
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
@@ -29,6 +32,17 @@ TRUNCATION_MARKER = "…"
 DEFAULT_MESSAGE_DELAY_SECONDS = 2.2
 RECONNECT_INITIAL_SECONDS = 5.0
 RECONNECT_MAX_SECONDS = 300.0
+
+# After (re)connecting, a broker can hand over a burst of packets that were relayed
+# while we were away. Such packets carry the gateway's rx_time; anything older than
+# this many seconds is dropped during the first seconds after a connect, so a
+# reconnect does not pour yesterday's traffic into Delta Chat.
+DEFAULT_BACKLOG_SUPPRESS_SECONDS = 60.0
+STARTUP_DRAIN_SECONDS = 15.0
+
+# Where the dedupe table lives. It is a plain SQLite file next to nodes.json, so a
+# restart does not re-bridge packets that are still inside the five-minute window.
+SEEN_DB = "seen.sqlite3"
 
 
 def xor_checksum(data: bytes) -> int:
@@ -167,6 +181,13 @@ class BrokerConfig:
         self.message_delay_seconds = float(
             _conf_value(values, "message_delay_seconds", DEFAULT_MESSAGE_DELAY_SECONDS)
         )
+        self.outbound_mode = str(_conf_value(values, "outbound_mode", "enabled")).strip().lower()
+        if self.outbound_mode not in ("enabled", "listen_only"):
+            print(f"mqtt.conf: broker '{name}': unknown outbound_mode {self.outbound_mode!r}; listening only")
+            self.outbound_mode = "listen_only"
+        self.backlog_suppress_seconds = float(
+            _conf_value(values, "backlog_suppress_seconds", DEFAULT_BACKLOG_SUPPRESS_SECONDS)
+        )
         self._keys = dict(keys)
         self.chats = dict(chats)
         self._decoded_keys: Dict[str, bytes] = {}
@@ -290,6 +311,8 @@ class MQTTConfig:
             "admin_email": str,
             "max_text_bytes": int,
             "message_delay_seconds": float,
+            "backlog_suppress_seconds": float,
+            "outbound_mode": str,
         }
         for name, broker in self.brokers.items():
             prefix = "MQTT_" if name == DEFAULT_BROKER_NAME else f"MQTT_{_env_name(name)}_"
@@ -604,16 +627,35 @@ class RecentPackets:
     A Meshtastic packet is relayed by every gateway that hears it, so the same
     `(from, id)` can arrive on two brokers seconds apart. This collapses those
     copies before they reach Delta Chat.
+
+    With a `path` the table lives in SQLite, so a bot restart inside the five-minute
+    window does not re-bridge packets it has already delivered.
     """
 
-    def __init__(self, ttl_seconds: float = 300.0, limit: int = 4096):
+    def __init__(self, ttl_seconds: float = 300.0, limit: int = 4096, path: str | None = None):
         self.ttl = ttl_seconds
         self.limit = limit
         self._seen: Dict[tuple[int, int], float] = {}
         self._last_prune = 0.0
+        self._db: sqlite3.Connection | None = None
+        if path:
+            try:
+                self._db = sqlite3.connect(path, check_same_thread=False)
+                self._db.execute(
+                    "CREATE TABLE IF NOT EXISTS seen ("
+                    " sender INTEGER NOT NULL, packet_id INTEGER NOT NULL,"
+                    " seen_at REAL NOT NULL, PRIMARY KEY (sender, packet_id))"
+                )
+                self._db.commit()
+            except Exception as error:
+                print(f"dedupe: cannot use {path} ({error}); falling back to memory")
+                self._db = None
 
     def first_seen(self, from_id: int, packet_id: int) -> bool:
         """True the first time this packet is handled, False for any repeat."""
+        if self._db is not None:
+            return self._first_seen_db(from_id, packet_id)
+
         now = time.monotonic()
         if now - self._last_prune > 30:
             self._prune(now)
@@ -625,6 +667,36 @@ class RecentPackets:
         if len(self._seen) > self.limit:
             self._prune(now, force=True)
         return True
+
+    def _first_seen_db(self, from_id: int, packet_id: int) -> bool:
+        now = time.time()
+        try:
+            cursor = self._db.execute(
+                "INSERT OR IGNORE INTO seen (sender, packet_id, seen_at) VALUES (?, ?, ?)",
+                (from_id, packet_id, now),
+            )
+            fresh = cursor.rowcount > 0
+            if not fresh:
+                row = self._db.execute(
+                    "SELECT seen_at FROM seen WHERE sender = ? AND packet_id = ?",
+                    (from_id, packet_id),
+                ).fetchone()
+                if row and now - row[0] <= self.ttl:
+                    self._db.commit()
+                    return False
+                self._db.execute(
+                    "UPDATE seen SET seen_at = ? WHERE sender = ? AND packet_id = ?",
+                    (now, from_id, packet_id),
+                )
+            if now - self._last_prune > 30:
+                self._db.execute("DELETE FROM seen WHERE seen_at < ?", (now - self.ttl,))
+                self._last_prune = now
+            self._db.commit()
+            return True
+        except Exception as error:
+            print(f"dedupe: database error ({error}); falling back to memory for this packet")
+            self._db = None
+            return True
 
     def _prune(self, now: float, force: bool = False) -> None:
         for key in [key for key, stamp in self._seen.items() if now - stamp > self.ttl]:
@@ -649,6 +721,7 @@ class BrokerRuntime:
         self.connected = False
         self._publish_lock = threading.Lock()
         self._last_publish = 0.0
+        self.connected_at = 0.0
 
     def publish(self, topic: str, payload: bytes) -> bool:
         """Publish from the Delta Chat thread; False when this broker is not connected.
@@ -657,6 +730,10 @@ class BrokerRuntime:
         wraps the client in a brand-new event loop while it is owned by another one.
         That only works while nothing else is in flight.
         """
+        if self.broker.outbound_mode == "listen_only":
+            print(f"MQTT {self.broker.name}: listen-only, not sending to {topic}")
+            return False
+
         client = self.client
         loop = self.loop
         if not self.connected or client is None or loop is None:
@@ -691,10 +768,11 @@ class BrokerRuntime:
                     print(f"MQTT {broker.describe()}: connected")
                     self.client = client
                     self.connected = True
+                    self.connected_at = time.time()
                     backoff = RECONNECT_INITIAL_SECONDS
                     await subscribe_and_initial_publish(client, broker)
                     async for message in client.messages:
-                        handle_incoming(broker, message.payload, seen)
+                        handle_incoming(broker, message.payload, seen, self.connected_at)
             except asyncio.CancelledError:
                 raise
             except aiomqtt.exceptions.MqttCodeError as error:
@@ -708,7 +786,24 @@ class BrokerRuntime:
             backoff = min(backoff * 2, RECONNECT_MAX_SECONDS)
 
 
-def handle_incoming(broker: BrokerConfig, payload: bytes, seen: RecentPackets) -> None:
+def is_backlogged(broker: BrokerConfig, packet: mesh_pb2.MeshPacket, connected_at: float) -> bool:
+    """True for an old packet that belongs to the burst right after a connect.
+
+    Only the first `STARTUP_DRAIN_SECONDS` after a reconnect are filtered, and only
+    packets that carry `rx_time` (a real gateway sets it; synthetic ones may not).
+    A packet with no timestamp is never dropped on a guess.
+    """
+    if broker.backlog_suppress_seconds <= 0 or connected_at <= 0:
+        return False
+    if time.time() - connected_at > STARTUP_DRAIN_SECONDS:
+        return False
+    rx_time = int(getattr(packet, "rx_time", 0) or 0)
+    if rx_time <= 0:
+        return False
+    return time.time() - rx_time > broker.backlog_suppress_seconds
+
+
+def handle_incoming(broker: BrokerConfig, payload: bytes, seen: RecentPackets, connected_at: float = 0.0) -> None:
     """Turn one MQTT message into a Delta Chat post, if this broker maps its channel."""
     envelope = mqtt_pb2.ServiceEnvelope()
     try:
@@ -719,6 +814,9 @@ def handle_incoming(broker: BrokerConfig, payload: bytes, seen: RecentPackets) -
     packet = envelope.packet
     sender = getattr(packet, "from")
     if sender == broker.userid_number:
+        return
+    if is_backlogged(broker, packet, connected_at):
+        print(f"MQTT {broker.name}: packet {sender}/{packet.id} is older than the backlog window; ignoring")
         return
     if not seen.first_seen(sender, packet.id):
         print(f"MQTT {broker.name}: duplicate packet {sender}/{packet.id}; ignoring")
@@ -789,9 +887,77 @@ async def main():
         for chat_id, (broker_name, channel) in config.chat_routes.items():
             print(f"Chat {chat_id} <-> {broker_name}/{channel}")
 
-    seen = RecentPackets()
+    seen = RecentPackets(path=SEEN_DB)
     await asyncio.gather(*(runtime.run(seen) for runtime in broker_runtimes.values()))
 
 
-if __name__ == "__main__":
+def check_config() -> int:
+    """Validate `mqtt.conf` without touching the network; returns a shell exit code.
+
+    Catches the mistakes that otherwise surface as silence at runtime: a key that is
+    not base64, a chat mapped to a channel without a key, a userid that is not a
+    32-bit node number.
+    """
+    problems: list[str] = []
+    print(f"brokers: {len(config.brokers)}")
+
+    for name, broker in config.brokers.items():
+        print(
+            f"\n[{name}] {broker.host}:{broker.port} root={broker.root_topic} "
+            f"userid={broker.userid} outbound={broker.outbound_mode}"
+        )
+        if not 1 <= broker.userid_number <= 0xFFFFFFFF:
+            problems.append(f"{name}: userid {broker.userid_number} is not a 32-bit node number")
+        if broker.message_delay_seconds < 0:
+            problems.append(f"{name}: message_delay_seconds must not be negative")
+        if broker.max_text_bytes <= 0:
+            problems.append(f"{name}: max_text_bytes must be positive")
+        if broker.backlog_suppress_seconds < 0:
+            problems.append(f"{name}: backlog_suppress_seconds must not be negative")
+
+        try:
+            keys = broker.keys
+        except Exception as error:
+            problems.append(f"{name}: a channel key is not valid base64 ({error})")
+            keys = {}
+        for channel, key in keys.items():
+            if len(key) not in (16, 32):
+                problems.append(
+                    f"{name}/{channel}: channel key is {len(key)} bytes, expected 16 or 32"
+                )
+        for channel, chat_id in broker.chats.items():
+            if channel not in keys:
+                problems.append(f"{name}/{channel}: chat {chat_id} has no channel key")
+            if chat_id <= 0:
+                problems.append(f"{name}/{channel}: chat id {chat_id} is not a Delta Chat chat id")
+
+        print(f"  channels: {', '.join(sorted(keys)) or 'none'}")
+        chats = ", ".join(f"{channel}={chat_id}" for channel, chat_id in broker.chats.items())
+        print(f"  chats: {chats or 'none'}")
+
+    print(f"\nroutes: {len(config.chat_routes)}")
+    for chat_id, (broker_name, channel) in sorted(config.chat_routes.items()):
+        print(f"  chat {chat_id} <-> {broker_name}/{channel}")
+
+    if problems:
+        print("\nproblems:")
+        for problem in problems:
+            print(f"  - {problem}")
+        return 1
+
+    print("\nok")
+    return 0
+
+
+def cli() -> int:
+    parser = argparse.ArgumentParser(description="Meshtastic <-> Delta Chat bridge")
+    parser.add_argument("--check", action="store_true", help="validate mqtt.conf and exit")
+    arguments = parser.parse_args()
+    if arguments.check:
+        return check_config()
     asyncio.run(main())
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(cli())
