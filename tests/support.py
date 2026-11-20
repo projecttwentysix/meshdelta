@@ -70,11 +70,23 @@ def _cipher(key: bytes, packet_id: int, from_id: int):
     return Cipher(algorithms.AES(key), modes.CTR(nonce), backend=default_backend())
 
 
-def _encrypt_data(key: bytes, packet_id: int, from_id: int, portnum: int, payload: bytes) -> bytes:
+def _encrypt_data(
+    key: bytes,
+    packet_id: int,
+    from_id: int,
+    portnum: int,
+    payload: bytes,
+    reply_id: int = 0,
+    emoji: bool = False,
+) -> bytes:
     data = mesh_pb2.Data()
     data.portnum = portnum
     data.payload = payload
     data.bitfield = 1
+    if reply_id:
+        data.reply_id = reply_id
+    if emoji:
+        data.emoji = 1
     encryptor = _cipher(key, packet_id, from_id).encryptor()
     return encryptor.update(data.SerializeToString()) + encryptor.finalize()
 
@@ -88,6 +100,8 @@ def make_envelope(
     channel: str = CHANNEL,
     packet_id: int | None = None,
     to: int = BROADCAST_NUM,
+    reply_id: int = 0,
+    emoji: bool = False,
 ) -> mqtt_pb2.ServiceEnvelope:
     packet_id = packet_id if packet_id is not None else secrets.randbits(32)
     packet = mesh_pb2.MeshPacket()
@@ -98,7 +112,9 @@ def make_envelope(
     packet.channel = channel_hash(channel, key)
     packet.hop_limit = 3
     packet.hop_start = 3
-    packet.encrypted = _encrypt_data(key, packet_id, from_id, portnum, payload)
+    packet.encrypted = _encrypt_data(
+        key, packet_id, from_id, portnum, payload, reply_id=reply_id, emoji=emoji
+    )
 
     envelope = mqtt_pb2.ServiceEnvelope()
     envelope.packet.CopyFrom(packet)
@@ -153,6 +169,8 @@ def decode_envelope(raw: bytes, keys: dict[str, bytes] = KEYS) -> dict:
         "gateway_id": envelope.gateway_id,
         "portnum": decoded.portnum,
         "want_response": decoded.want_response,
+        "reply_id": decoded.reply_id,
+        "emoji": bool(decoded.emoji),
         "text": None,
         "user": None,
     }
@@ -506,8 +524,26 @@ class DcControl:
                 raise RuntimeError("fake Delta Chat client is not connected")
             self._conn.sendall(data)
 
-    def incoming(self, text: str, *, chat_id: int = CHAT_ID, addr: str = "alice@example.com", name: str = "Alice") -> None:
-        self.send(type="incoming", chat_id=chat_id, text=text, addr=addr, display_name=name)
+    def incoming(
+        self,
+        text: str,
+        *,
+        chat_id: int = CHAT_ID,
+        addr: str = "alice@example.com",
+        name: str = "Alice",
+        message_id: int | None = None,
+        reply_to: int | None = None,
+    ) -> None:
+        command = dict(type="incoming", chat_id=chat_id, text=text, addr=addr, display_name=name)
+        if message_id is not None:
+            command["id"] = message_id
+        if reply_to is not None:
+            command["reply_to"] = reply_to
+        self.send(**command)
+
+    def reaction(self, msg_id: int, reaction: str) -> None:
+        """Fire a Delta Chat reaction event for a message the bot can see."""
+        self.send(type="reaction", msg_id=msg_id, reaction=reaction)
 
     def events(self, kind: str | None = None) -> list[dict]:
         with self._cv:

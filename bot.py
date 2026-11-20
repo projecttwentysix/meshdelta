@@ -395,16 +395,36 @@ class MeshtasticMessage(ABC):
 
 
 class MeshtasticTextMessage(MeshtasticMessage):
-    def __init__(self, payload: str | None = None, config: BrokerConfig | None = None, channel_id = None):
+    def __init__(
+        self,
+        payload: str | None = None,
+        config: BrokerConfig | None = None,
+        channel_id=None,
+        *,
+        reply_id: int = 0,
+        emoji: bool = False,
+    ):
         self.type = portnums_pb2.TEXT_MESSAGE_APP
+        # `reply_id` is the mesh packet this message answers or reacts to; `emoji`
+        # marks a tapback, where the payload is the emoji itself (see mesh.proto).
+        self.reply_id = reply_id
+        self.emoji = emoji
         if payload is not None or config is not None:
             super().__init__(payload.encode("utf-8"), config, channel_id)
+
+    def decorate_data(self, data_msg: mesh_pb2.Data) -> None:
+        if self.reply_id:
+            data_msg.reply_id = self.reply_id
+        if self.emoji:
+            data_msg.emoji = 1
 
     @classmethod
     def decode(cls, packet: mesh_pb2.MeshPacket) -> "MeshtasticTextMessage":
         obj = cls()
-        cls.message_id = packet.id
-        cls.text = packet.decoded.payload.decode("utf-8")
+        obj.message_id = packet.id
+        obj.text = packet.decoded.payload.decode("utf-8", "replace")
+        obj.reply_id = packet.decoded.reply_id
+        obj.emoji = bool(packet.decoded.emoji)
         return obj
 
 hooks = events.HookCollection()
@@ -414,6 +434,7 @@ rpc = None
 config = MQTTConfig()
 nodes: Dict[str, str] = {}
 broker_runtimes: Dict[str, "BrokerRuntime"] = {}
+messages: "MessageMap | None" = None
 
 
 @hooks.on(events.RawEvent)
@@ -425,6 +446,38 @@ def log_event(event):
         print(event.msg)
     elif event.kind == EventType.ERROR:
         print(event.msg)
+    elif event.kind in (EventType.INCOMING_REACTION, EventType.REACTIONS_CHANGED):
+        on_reaction(event)
+
+def on_reaction(event) -> None:
+    """Relay a Delta Chat reaction to the mesh as a tapback on the original packet."""
+    if messages is None or account is None:
+        return
+
+    msg_id = getattr(event, "msg_id", None)
+    reaction = getattr(event, "reaction", None)
+    if reaction is None:
+        quoted = getattr(event, "msg", None)
+        reaction = getattr(quoted, "reaction", None) if quoted is not None else None
+    if msg_id is None or reaction is None:
+        return
+
+    mesh_id = messages.mesh_for_dc(msg_id)
+    chat_id = messages.chat_for_dc(msg_id)
+    if mesh_id is None or chat_id is None:
+        print(f"DC reaction on message {msg_id}: no mesh packet known; dropping")
+        return
+
+    route = config.chat_routes.get(chat_id)
+    runtime = broker_runtimes.get(route[0]) if route else None
+    if runtime is None:
+        return
+
+    message = MeshtasticTextMessage(
+        reaction, runtime.broker, route[1], reply_id=mesh_id, emoji=True
+    )
+    runtime.publish(runtime.broker.publish_topic(route[1]), bytes(message))
+
 
 @hooks.on(events.NewMessage)
 def new_message(event):
@@ -525,12 +578,18 @@ def new_message(event):
         return
     sender_snapshot = snapshot.sender.get_snapshot()
     broker = runtime.broker
+    quoted_msg = getattr(snapshot, "quote", None)
+    quoted_mesh = None
+    if messages is not None and quoted_msg is not None:
+        quoted_mesh = messages.mesh_for_dc(getattr(quoted_msg, "id", 0))
     message = MeshtasticTextMessage(
         fit_utf8(f"{sender_snapshot['display_name']}: {snapshot.text}", broker.max_text_bytes),
         broker,
         channel_id,
+        reply_id=quoted_mesh or 0,
     )
-    runtime.publish(broker.publish_topic(channel_id), bytes(message))
+    if runtime.publish(broker.publish_topic(channel_id), bytes(message)) and messages is not None:
+        messages.remember(message.message_id, snapshot.id, snapshot.chat.id)
 
 
 class MeshtasticNodeInfoMessage(MeshtasticMessage):
@@ -741,6 +800,51 @@ class RecentPackets:
                 del self._seen[key]
 
 
+class MessageMap:
+    """Which Delta Chat message corresponds to which Meshtastic packet id.
+
+    Reactions and replies address a specific message by id, so bridging them needs a
+    table that survives a restart: `seen.sqlite3` already exists, this is a second
+    table in the same file.
+    """
+
+    def __init__(self, path: str):
+        self._db = sqlite3.connect(path, check_same_thread=False)
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS bridged ("
+            " mesh_id INTEGER PRIMARY KEY, dc_msg_id INTEGER NOT NULL,"
+            " chat_id INTEGER NOT NULL, seen_at REAL NOT NULL)"
+        )
+        self._db.execute("CREATE INDEX IF NOT EXISTS bridged_dc ON bridged (dc_msg_id)")
+        self._db.commit()
+
+    def remember(self, mesh_id: int, dc_msg_id: int, chat_id: int) -> None:
+        self._db.execute(
+            "INSERT OR REPLACE INTO bridged (mesh_id, dc_msg_id, chat_id, seen_at)"
+            " VALUES (?, ?, ?, ?)",
+            (mesh_id, dc_msg_id, chat_id, time.time()),
+        )
+        self._db.commit()
+
+    def dc_for_mesh(self, mesh_id: int) -> int | None:
+        row = self._db.execute(
+            "SELECT dc_msg_id FROM bridged WHERE mesh_id = ?", (mesh_id,)
+        ).fetchone()
+        return int(row[0]) if row else None
+
+    def mesh_for_dc(self, dc_msg_id: int) -> int | None:
+        row = self._db.execute(
+            "SELECT mesh_id FROM bridged WHERE dc_msg_id = ?", (dc_msg_id,)
+        ).fetchone()
+        return int(row[0]) if row else None
+
+    def chat_for_dc(self, dc_msg_id: int) -> int | None:
+        row = self._db.execute(
+            "SELECT chat_id FROM bridged WHERE dc_msg_id = ?", (dc_msg_id,)
+        ).fetchone()
+        return int(row[0]) if row else None
+
+
 class BrokerRuntime:
     """One broker's live connection: its own reconnect loop, and the publish path.
 
@@ -887,6 +991,19 @@ async def handle_incoming(broker: BrokerConfig, payload: bytes, seen: RecentPack
         chat_id = broker.chats.get(envelope.channel_id)
         if chat_id is None:
             return
+        if parsed.emoji:
+            target = messages.dc_for_mesh(parsed.reply_id) if messages else None
+            if target is None:
+                print(
+                    f"MQTT {broker.name}: reaction {parsed.text!r} to packet {parsed.reply_id} "
+                    "is not known here; dropping it"
+                )
+                return
+            try:
+                rpc.send_reaction(account.id, target, parsed.text)
+            except Exception as error:
+                print(f"MQTT {broker.name}: could not deliver reaction: {error}")
+            return
         sender_key = "!%08x" % sender
         sender_name = nodes.get(sender_key)
         if sender_name is None:
@@ -895,9 +1012,12 @@ async def handle_incoming(broker: BrokerConfig, payload: bytes, seen: RecentPack
             sender_name = "%08x" % sender
             if runtime is not None:
                 await runtime.request_node_info(sender, envelope.channel_id)
-        account.get_chat_by_id(chat_id).send_message(
-            text=parsed.text, override_sender_name=sender_name
+        quoted = messages.dc_for_mesh(parsed.reply_id) if messages and parsed.reply_id else None
+        sent = account.get_chat_by_id(chat_id).send_message(
+            text=parsed.text, override_sender_name=sender_name, quoted_msg=quoted
         )
+        if messages is not None and sent is not None and getattr(sent, "id", None):
+            messages.remember(packet.id, sent.id, chat_id)
     elif isinstance(parsed, MeshtasticNodeInfoMessage):
         update_nodes(parsed.id, parsed.long_name)
         print(
@@ -955,6 +1075,8 @@ async def main():
             print(f"Chat {chat_id} <-> {broker_name}/{channel}")
 
     seen = RecentPackets(path=SEEN_DB)
+    global messages
+    messages = MessageMap(SEEN_DB)
     await asyncio.gather(*(runtime.run(seen) for runtime in broker_runtimes.values()))
 
 

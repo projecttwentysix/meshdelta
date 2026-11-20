@@ -17,6 +17,10 @@ All notable changes to this project will be documented in this file.
   is picked automatically.
 
 ### Added
+- Reactions and replies are relayed in both directions. The new `bridged` table links
+  mesh packet ids to Delta Chat message ids, so a tapback (`Data.emoji` + `reply_id`)
+  becomes a Delta Chat reaction and back, and replies carry `quoted_msg` / `reply_id`.
+  A reaction to a packet the bridge does not know is dropped with a log line.
 - Unknown senders are asked for their user info automatically (the packet the phone
   app sends on "fetch user info"), so names appear without pressing anything. One
   request per node per `node_info_request_seconds` (3600), switchable with

@@ -126,6 +126,23 @@ normal. Two knobs:
 * `node_info_request_seconds` (default **3600**) — at most one request per node per
   window.
 
+## Reactions and replies
+
+Meshtastic carries a reaction as a text packet with the `emoji` flag set: the payload
+is the emoji, `reply_id` is the packet being reacted to. The bridge keeps a
+`bridged` table in `seen.sqlite3` that maps mesh packet ids to Delta Chat message ids,
+which is what makes those ids meaningful on both sides:
+
+* a tapback heard in the mesh becomes a Delta Chat reaction on the mapped message;
+* a reaction added in Delta Chat becomes a tapback in the mesh, addressed to the
+  original packet;
+* a reply in either direction carries the corresponding id (`quoted_msg` in Delta
+  Chat, `reply_id` in the mesh).
+
+A reaction for a packet the bridge never saw (for example after the database was
+wiped) is dropped with a log line instead of being sent as a stray "👍" text on the
+radio.
+
 ## Checking a config
 
 ```sh
