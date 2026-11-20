@@ -17,6 +17,13 @@ All notable changes to this project will be documented in this file.
   is picked automatically.
 
 ### Added
+- Outgoing text is cut to `max_text_bytes` (default 227) **UTF-8 bytes**: Meshtastic
+  carries text in one packet, and a long Cyrillic message overflows a naive character
+  slice. Truncated text ends with `…`.
+- `message_delay_seconds` (default 2.2) paces radio sends, because firmware rejects
+  phone-originated sends that are closer than about two seconds.
+- MQTT reconnects use exponential backoff (5 s doubling up to 5 minutes) instead of a
+  fixed five-second retry.
 - End-to-end test suite (`tests/`) that runs `bot.py` against a real TLS MQTT
   broker and a fake Delta Chat RPC server: bridging in both directions, node
   info persistence, admin commands, transport failover, and MQTT reconnection.

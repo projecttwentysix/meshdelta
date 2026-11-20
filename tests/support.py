@@ -593,6 +593,7 @@ password = test
 root_topic = {ROOT_TOPIC}
 userid = {BOT_USERID}
 admin_email = {admin_email}
+message_delay_seconds = 0
 
 [keys]
 {CHANNEL} = 1PG7OiApB1nwvP+rz05pAQ==
@@ -623,6 +624,7 @@ def bot_config_multi(brokers: list[dict], *, admin_email: str = ADMIN_EMAIL) -> 
             "password = test",
             f"root_topic = {broker.get('root_topic', ROOT_TOPIC)}",
             f"userid = {broker.get('userid', BOT_USERID)}",
+            "message_delay_seconds = 0",
         ]
         if broker.get("label"):
             lines.append(f"label = {broker['label']}")
