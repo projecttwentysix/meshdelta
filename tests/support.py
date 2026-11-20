@@ -152,6 +152,7 @@ def decode_envelope(raw: bytes, keys: dict[str, bytes] = KEYS) -> dict:
         "channel_id": envelope.channel_id,
         "gateway_id": envelope.gateway_id,
         "portnum": decoded.portnum,
+        "want_response": decoded.want_response,
         "text": None,
         "user": None,
     }

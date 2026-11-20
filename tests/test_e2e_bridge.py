@@ -14,6 +14,7 @@ from support import (
     BOT_USERID_STR,
     CHANNEL,
     CHAT_ID,
+    NODEINFO_APP,
     TEXT_MESSAGE_APP,
     decode_envelope,
     is_bot_announcement,
@@ -138,3 +139,51 @@ def test_long_message_is_cut_to_the_radio_budget(bot, probe, dc):
     assert text.startswith("Alice: ")
     assert text.endswith("…")
     assert len(text.encode("utf-8")) <= 227
+
+
+def test_unknown_sender_is_asked_for_its_user_info(bot, probe, dc):
+    """A name-less node gets a direct NODEINFO request, like the app's "fetch user info"."""
+    stranger = 0x0BADF00D
+    probe.publish(
+        f"msh/US/2/e/{CHANNEL}/!0badf00d",
+        text_envelope(stranger, "who am i").SerializeToString(),
+    )
+
+    # The message is still bridged, with the short id as the name.
+    event = dc.wait_for(
+        lambda e: e["type"] == "sent" and e["text"] == "who am i",
+        timeout=25,
+        description="message from an unknown node",
+    )
+    assert event["override_sender_name"] == "0badf00d"
+
+    request = probe.wait_for(
+        lambda m: decode_envelope(m.payload)["portnum"] == NODEINFO_APP
+        and decode_envelope(m.payload)["to"] == stranger
+        and decode_envelope(m.payload)["want_response"],
+        timeout=15,
+        description="node info request for the stranger",
+    )
+    assert request.topic == f"msh/US/2/e/{CHANNEL}/{BOT_USERID_STR}"
+
+
+def test_node_info_reply_names_the_sender(probe, start_bot, dc):
+    bot = start_bot(label="names")
+    wait_ready(probe, bot)
+
+    probe.publish(
+        f"msh/US/2/e/{CHANNEL}/!aabbccdd",
+        nodeinfo_envelope(0xAABBCCDD, "MEC", "Mecha").SerializeToString(),
+    )
+    time.sleep(0.5)
+    probe.publish(
+        f"msh/US/2/e/{CHANNEL}/!aabbccdd",
+        text_envelope(0xAABBCCDD, "now you know me").SerializeToString(),
+    )
+
+    event = dc.wait_for(
+        lambda e: e["type"] == "sent" and e["text"] == "now you know me",
+        timeout=25,
+        description="message after the node info reply",
+    )
+    assert event["override_sender_name"] == "Mecha"
