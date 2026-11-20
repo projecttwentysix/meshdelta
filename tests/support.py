@@ -470,11 +470,17 @@ class DcControl:
         self._thread.start()
 
     def _accept_loop(self) -> None:
-        try:
-            conn, _ = self._server.accept()
-        except OSError:
-            return
-        self._conn = conn
+        """Serve bot connections one after another: a test may restart the bot."""
+        while True:
+            try:
+                conn, _ = self._server.accept()
+            except OSError:
+                return
+            with self._lock:
+                self._conn = conn
+            threading.Thread(target=self._read_loop, args=(conn,), name="dc-reader", daemon=True).start()
+
+    def _read_loop(self, conn: socket.socket) -> None:
         try:
             reader = conn.makefile("r", encoding="utf-8")
             for line in reader:
@@ -487,6 +493,10 @@ class DcControl:
                     self._cv.notify_all()
         except (OSError, ValueError):
             return
+        finally:
+            with self._lock:
+                if self._conn is conn:
+                    self._conn = None
 
     def send(self, **command) -> None:
         data = (json.dumps(command) + "\n").encode("utf-8")
@@ -582,9 +592,16 @@ class BotProcess:
             self._log_handle = None
 
 
-def bot_config(port: int, *, admin_email: str = ADMIN_EMAIL, chats: dict[str, int] | None = None) -> str:
+def bot_config(
+    port: int,
+    *,
+    admin_email: str = ADMIN_EMAIL,
+    chats: dict[str, int] | None = None,
+    outbound_mode: str | None = None,
+) -> str:
     chats = chats or {CHANNEL: CHAT_ID}
     chat_lines = "\n".join(f"{channel} = {chat_id}" for channel, chat_id in chats.items())
+    outbound_line = f"outbound_mode = {outbound_mode}\n" if outbound_mode else ""
     return f"""[mqtt]
 host = localhost
 port = {port}
@@ -594,7 +611,7 @@ root_topic = {ROOT_TOPIC}
 userid = {BOT_USERID}
 admin_email = {admin_email}
 message_delay_seconds = 0
-
+{outbound_line}
 [keys]
 {CHANNEL} = 1PG7OiApB1nwvP+rz05pAQ==
 
@@ -651,10 +668,13 @@ def spawn_bot(
     chats: dict[str, int] | None = None,
     label: str = "bot",
     brokers: list[dict] | None = None,
+    outbound_mode: str | None = None,
 ) -> BotProcess:
     workdir.mkdir(parents=True, exist_ok=True)
     if brokers is None:
-        config_text = bot_config(port, admin_email=admin_email, chats=chats)
+        config_text = bot_config(
+            port, admin_email=admin_email, chats=chats, outbound_mode=outbound_mode
+        )
     else:
         config_text = bot_config_multi(brokers, admin_email=admin_email)
     (workdir / "mqtt.conf").write_text(config_text, encoding="utf-8")
@@ -714,3 +734,36 @@ def is_outgoing_text(expected: str):
         return info["from_id"] == BOT_USERID and info["text"] == expected
 
     return predicate
+
+def wait_logged(bot: BotProcess, fragment: str, timeout: float = 25.0) -> str:
+    """Wait until the bot's own output contains `fragment` (listen-only has no announcement)."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        log = bot.read_log()
+        if fragment in log:
+            return log
+        time.sleep(0.2)
+    raise AssertionError(f"timed out waiting for {fragment!r}\n--- bot output ---\n{bot.read_log()}")
+
+
+def run_check(workdir: Path, *, config_text: str | None = None) -> tuple[int, str]:
+    """Run `bot.py --check` in a directory and return (exit code, output)."""
+    workdir.mkdir(parents=True, exist_ok=True)
+    if config_text is not None:
+        (workdir / "mqtt.conf").write_text(config_text, encoding="utf-8")
+    env = os.environ.copy()
+    python_path = [str(TESTS_DIR / "dc_fake")]
+    if env.get("MESHDELTA_PYLIBS"):
+        python_path.append(env["MESHDELTA_PYLIBS"])
+    if env.get("PYTHONPATH"):
+        python_path.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(python_path)
+    completed = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "bot.py"), "--check"],
+        cwd=str(workdir),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    return completed.returncode, completed.stdout + completed.stderr

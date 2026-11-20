@@ -56,7 +56,7 @@ def start_bot(broker, certs, dc, tmp_path_factory):
     def factory(**kwargs):
         counter["n"] += 1
         label = kwargs.pop("label", f"case{counter['n']}")
-        workdir = tmp_path_factory.mktemp(f"run-{label}")
+        workdir = kwargs.pop("workdir", None) or tmp_path_factory.mktemp(f"run-{label}")
         bot = support.spawn_bot(
             port=broker.port,
             workdir=workdir,

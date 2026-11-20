@@ -17,6 +17,14 @@ All notable changes to this project will be documented in this file.
   is picked automatically.
 
 ### Added
+- `outbound_mode = listen_only`: receive from the mesh into Delta Chat, publish nothing.
+- `backlog_suppress_seconds` (60 by default): during the first 15 seconds after a
+  connect, packets whose `rx_time` is older than the threshold are ignored, so a
+  reconnect does not dump a replayed backlog into Delta Chat.
+- `python bot.py --check` validates `mqtt.conf` and prints the resolved routes without
+  connecting to anything.
+- De-duplication moved to `seen.sqlite3`, so a restart inside the five-minute window
+  does not re-bridge packets that were already delivered.
 - Outgoing text is cut to `max_text_bytes` (default 227) **UTF-8 bytes**: Meshtastic
   carries text in one packet, and a long Cyrillic message overflows a naive character
   slice. Truncated text ends with `…`.
