@@ -5,8 +5,8 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from meshtastic.protobuf import mesh_pb2, mqtt_pb2, portnums_pb2
 from deltachat_rpc_client import Rpc, DeltaChat, EventType, events, Bot
 from contextlib import suppress
-import threading
 import logging
+import threading
 import time
 import ssl
 from configparser import ConfigParser
@@ -339,7 +339,6 @@ rpc = None
 config = MQTTConfig()
 nodes: Dict[str, str] = {}
 broker_runtimes: Dict[str, "BrokerRuntime"] = {}
-_message_failover_attempts = {}
 
 
 @hooks.on(events.RawEvent)
@@ -351,114 +350,6 @@ def log_event(event):
         print(event.msg)
     elif event.kind == EventType.ERROR:
         print(event.msg)
-    elif event.kind == EventType.MSG_FAILED:
-        on_msg_failed(event)
-
-def on_msg_failed(event):
-    global account, rpc, _message_failover_attempts
-    if account is None or rpc is None:
-        return
-
-    msg_id = getattr(event, 'msg_id', None)
-    if not msg_id:
-        return
-
-    try:
-        if len(_message_failover_attempts) > 1000:
-            _message_failover_attempts.clear()
-
-        state = _message_failover_attempts.get(msg_id)
-        if state is None:
-            state = {'count': 0, 'transports': set()}
-            _message_failover_attempts[msg_id] = state
-
-        if state['count'] >= 10:
-            return
-
-        state['count'] += 1
-
-        try:
-            msg_snapshot = rpc.get_message(account.id, msg_id)
-            msg_state = msg_snapshot.get('state') if isinstance(msg_snapshot, dict) else getattr(msg_snapshot, 'state', None)
-            if msg_state != 24:
-                return
-        except Exception:
-            return
-
-        try:
-            transports = rpc.list_transports(account.id)
-        except Exception:
-            transports = []
-
-        if len(transports) <= 1:
-            return
-
-        current_addr = rpc.get_config(account.id, "configured_addr") or rpc.get_config(account.id, "addr")
-        if not current_addr:
-            return
-
-        current_idx = -1
-        for idx, t in enumerate(transports):
-            t_addr = t.get('addr') if isinstance(t, dict) else getattr(t, 'addr', None)
-            if t_addr and t_addr.lower() == current_addr.lower():
-                current_idx = idx
-                break
-
-        if current_idx == -1:
-            current_idx = 0
-
-        next_idx = (current_idx + 1) % len(transports)
-        next_t = transports[next_idx]
-        next_addr = next_t.get('addr') if isinstance(next_t, dict) else getattr(next_t, 'addr', None)
-
-        if not next_addr or next_addr.lower() == current_addr.lower():
-            return
-
-        if next_addr.lower() in state['transports']:
-            if len(state['transports']) >= len(transports):
-                return
-
-        state['transports'].add(current_addr.lower())
-
-        delay = min(300, 5 * (2 ** (state['count'] - 1)))
-        init_addr = current_addr
-
-        def delayed_resend():
-            try:
-                rpc.set_config(account.id, "configured_addr", next_addr)
-                import time
-                time.sleep(1)
-                rpc.resend_messages(account.id, [msg_id])
-                
-                start_time = time.time()
-                delivered = False
-                while time.time() - start_time < 10:
-                    try:
-                        raw_msg = rpc.get_message(account.id, msg_id)
-                        if raw_msg:
-                            m_state = raw_msg.get('state') if isinstance(raw_msg, dict) else getattr(raw_msg, 'state', None)
-                            if m_state in (26, 28):
-                                delivered = True
-                                break
-                            if m_state == 24:
-                                break
-                    except Exception:
-                        pass
-                    time.sleep(0.5)
-            except Exception:
-                pass
-            finally:
-                try:
-                    rpc.set_config(account.id, "configured_addr", init_addr)
-                except Exception:
-                    pass
-
-        import threading
-        threading.Timer(delay, delayed_resend).start()
-
-    except Exception as e:
-        print(f"Failover error: {e}")
-
 
 @hooks.on(events.NewMessage)
 def new_message(event):
@@ -494,7 +385,7 @@ def new_message(event):
             return
 
         # Admin Commands
-        if cmd in ("/transports", "/addtransport", "/rmtransport", "/setprimary"):
+        if cmd in ("/transports", "/addtransport", "/rmtransport"):
             if not is_admin:
                 snapshot.chat.send_message(text="❌ Only the bot administrator can use this command.")
                 return
@@ -502,12 +393,11 @@ def new_message(event):
             if cmd == "/transports":
                 try:
                     transports = rpc.list_transports(account.id)
-                    current_addr = rpc.get_config(account.id, "configured_addr") or rpc.get_config(account.id, "addr")
                     reply = "🔌 **Mail Relays (Transports)**\n\n"
                     for t in transports:
                         addr = t.get('addr') if isinstance(t, dict) else getattr(t, 'addr', None)
-                        mark = "✅ (Primary)" if addr and addr.lower() == current_addr.lower() else "🔄 (Backup)"
-                        reply += f"{mark} `{addr}`\n"
+                        reply += f"• `{addr}`\n"
+                    reply += "\nRelays are picked automatically; there is no primary to set."
                     snapshot.chat.send_message(text=reply)
                 except Exception as e:
                     snapshot.chat.send_message(text=f"❌ Failed to list transports: {e}")
@@ -544,18 +434,6 @@ def new_message(event):
                     snapshot.chat.send_message(text=f"❌ Failed: {e}")
                 return
 
-            elif cmd == "/setprimary":
-                addr = text[len("/setprimary"):].strip()
-                if not addr:
-                    snapshot.chat.send_message(text="Usage: /setprimary user@example.com")
-                    return
-                try:
-                    rpc.set_config(account.id, "configured_addr", addr)
-                    snapshot.chat.send_message(text=f"✅ Primary set to `{addr}`.")
-                except Exception as e:
-                    snapshot.chat.send_message(text=f"❌ Failed: {e}")
-                return
-        
         # Ignore any other commands (do not bridge them)
         return
 
