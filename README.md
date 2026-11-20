@@ -101,9 +101,8 @@ You can configure an `admin_email` in `mqtt.conf` to enable the bot administrato
 - `/transports` — Show configured mail relays.
 - `/addtransport <user@example.com> <password123>` — Add a backup mail relay.
 - `/rmtransport <user@example.com>` — Remove a mail relay.
-- `/setprimary <user@example.com>` — Set a specific transport as primary.
 
-The bot automatically retries failed messages using backup transports with an exponential backoff.
+There is no primary relay to choose: Delta Chat core picks a working transport for sending and switches to another one when the current relay returns an error.
 
 support the project - 
 monero:48zwQPpAqkKLJSnavwE29vBx1ejWB8dexhemqXz2dWKJbWaukbREefF3pRws3dfPn3cdNAcKUNhrQPGKntNL1rkMM6EKPuo

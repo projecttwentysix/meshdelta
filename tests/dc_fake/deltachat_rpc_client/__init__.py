@@ -169,7 +169,7 @@ class Rpc:
             {"addr": "primary@example.com", "password": "primary-pass"},
             {"addr": "backup@example.com", "password": "backup-pass"},
         ]
-        self.config = {"configured_addr": "primary@example.com", "addr": "primary@example.com"}
+        self.config = {"addr": "primary@example.com"}
         self.messages: dict[int, int] = {}
 
     @classmethod

@@ -3,6 +3,19 @@
 All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
+### Removed
+- Manual transport failover, along with `/setprimary` and the `configured_addr`
+  bookkeeping behind it. Core 2.64 switches to another SMTP transport when the
+  current one returns an error, and core 2.66 removed `configured_addr`
+  entirely, so the bot was setting a config key that no longer exists.
+
+### Changed
+- Delta Chat core and client pinned to 2.69.0 (they are released together);
+  `deltachat2`/`deltabot-cli` dropped from the runtime pins — `cli.py` is not in
+  this repository and bot.py never imports them.
+- `/transports` lists the relays without a primary marker and says that a relay
+  is picked automatically.
+
 ### Added
 - End-to-end test suite (`tests/`) that runs `bot.py` against a real TLS MQTT
   broker and a fake Delta Chat RPC server: bridging in both directions, node

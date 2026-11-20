@@ -39,8 +39,7 @@ def test_admin_lists_transports(bot, dc):
     text = event["text"]
     assert "primary@example.com" in text
     assert "backup@example.com" in text
-    assert "✅ (Primary)" in text
-    assert "🔄 (Backup)" in text
+    assert "picked automatically" in text
 
 
 def test_admin_manages_transport_lifecycle(bot, dc):
@@ -55,20 +54,10 @@ def test_admin_manages_transport_lifecycle(bot, dc):
     )
     assert added["addr"] == "new@example.com"
 
-    dc.incoming("/setprimary new@example.com", addr=ADMIN_EMAIL, name="Admin")
-    dc.wait_for(sent_with("Primary set to"), timeout=20, since=mark)
-    configured = dc.wait_for(
-        lambda e: e.get("type") == "rpc" and e.get("method") == "set_config" and e.get("key") == "configured_addr",
-        timeout=10,
-        since=mark,
-    )
-    assert configured["value"] == "new@example.com"
-
     list_mark = dc.mark()
     dc.incoming("/transports", addr=ADMIN_EMAIL, name="Admin")
     listing = dc.wait_for(sent_with("Mail Relays"), timeout=20, since=list_mark)
-    line = next(line for line in listing["text"].splitlines() if "new@example.com" in line)
-    assert "Primary" in line
+    assert "new@example.com" in listing["text"]
 
     dc.incoming("/rmtransport new@example.com", addr=ADMIN_EMAIL, name="Admin")
     dc.wait_for(sent_with("removed"), timeout=20, since=mark)
@@ -99,7 +88,7 @@ def test_bridge_command_reports_chat_mapping(bot, dc):
     assert "longfast" in event["text"]
 
 
-@pytest.mark.parametrize("command", ["/help", "/unknown", "/Transports-typo"])
+@pytest.mark.parametrize("command", ["/help", "/unknown", "/Transports-typo", "/setprimary admin@example.com"])
 def test_unknown_commands_are_ignored(bot, probe, dc, command):
     probe_mark = probe.mark()
     dc_mark = dc.mark()

@@ -4,12 +4,8 @@
 # always carry the same version: bot.py talks to deltachat-rpc-server over
 # JSON-RPC, and a mismatch surfaces as "-32601 Method not found" at call time
 # rather than as an import error.
-deltachat-rpc-client==2.59.0
-deltachat-rpc-server==2.59.0
-
-# Used by cli.py, not by bot.py.
-deltachat2==0.9.0
-deltabot-cli==8.0.0
+deltachat-rpc-client==2.69.0
+deltachat-rpc-server==2.69.0
 
 aiomqtt==2.5.0
 cryptography==46.0.3

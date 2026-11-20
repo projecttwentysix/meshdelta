@@ -40,8 +40,6 @@ SERVER_BINARY = "deltachat-rpc-server"
 # Account wrappers bot.py uses.  ``@futuremethod`` hides the real signature
 # behind ``__get__``, so presence is all that can be checked here.
 WRAPPED_METHODS = [
-    "get_config",
-    "set_config",
     "get_chat_by_id",
     "get_message_by_id",
     "list_transports",
@@ -56,7 +54,6 @@ WRAPPED_METHODS = [
 RAW_RPC_CALLS = {
     "list_transports": (),
     "get_message": (1,),
-    "resend_messages": ([],),
     "delete_transport": ("smoke@example.invalid",),
 }
 
@@ -140,9 +137,9 @@ def test_account_roundtrip(core):
     """The transport works in both directions, not just the health check."""
     _dc_client, _deltachat, _rpc, account = core
 
-    # `configured_addr` is what bot.py reads to decide whether a transport is
-    # configured; it is unset on a fresh account.
-    assert not account.get_config("configured_addr")
+    # A fresh account has no relays yet; they are discovered through the list
+    # API, and `configured_addr` no longer exists (core 2.66 removed it).
+    assert _rpc.list_transports(account.id) == []
 
     account.set_config("displayname", "meshdelta smoke")
     assert account.get_config("displayname") == "meshdelta smoke"

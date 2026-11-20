@@ -20,17 +20,16 @@ Delta Chat side            bridge                         Meshtastic side
 * Only the Delta Chat RPC server is faked (`tests/dc_fake/deltachat_rpc_client`),
   because the real one needs `deltachat-rpc-server` and a provisioned e-mail
   account. The fake implements the API surface `bot.py` uses and talks to the
-  test over a local JSON socket: it can inject incoming messages, fire
-  `MSG_FAILED`, and records everything the bot sends (`send_message`,
-  `set_config`, `resend_messages`, transport changes).
+  test over a local JSON socket: it can inject incoming messages and records
+  everything the bot sends (`send_message`, transport changes).
 
 ## What is covered
 
 | File | Scenarios |
 | --- | --- |
 | `test_e2e_bridge.py` | startup NODEINFO announcement; DC → MQTT (text + sender prefix); MQTT → DC (decryption + `nodes.json` sender names); unmapped chats; own-message filtering; blank messages |
-| `test_e2e_admin.py` | admin commands (`/transports`, `/addtransport`, `/rmtransport`, `/setprimary`), rejection of non-admins, commands disabled without `admin_email`, `/bridge`, unknown commands not bridged |
-| `test_e2e_resilience.py` | `MSG_FAILED` failover to a backup transport and restore, reconnection after a broker restart (regression test for #1) |
+| `test_e2e_admin.py` | admin commands (`/transports`, `/addtransport`, `/rmtransport`), rejection of non-admins, commands disabled without `admin_email`, `/bridge`, unknown commands (including the retired `/setprimary`) not bridged |
+| `test_e2e_resilience.py` | reconnection after a broker restart (regression test for #1) |
 | `test_e2e_multi_broker.py` | several brokers: per-broker announcements, routing a Delta Chat chat to its own broker, a message from the second broker landing in its chat, one packet heard twice bridged once, and an unreachable broker not blocking a healthy one |
 
 ## Requirements
