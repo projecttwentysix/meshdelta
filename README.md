@@ -108,6 +108,24 @@ Rules of the multi-broker form:
   `rx_time` is older than the threshold are ignored. Packets without `rx_time` are
   never dropped on a guess.
 
+## Sender names
+
+The mesh only announces a node's name in a NodeInfo packet, which a node sends on its
+own schedule (often once an hour) — that is why the phone app has a "fetch user info"
+button. The bridge does the same thing automatically: when a message arrives from a
+node it has no name for, it asks that node directly (a `NODEINFO_APP` packet addressed
+to it with `want_response`), remembers the reply in `nodes.json`, and bridges the
+message with the short node id as the name in the meantime. The next message from that
+node carries the real name.
+
+The firmware throttles these: a node sends its info at most every 10 minutes and
+suppresses replies to a requester it heard within 12 hours, so a missing reply is
+normal. Two knobs:
+
+* `lookup_node_info` (default **true**) — set to false to never ask.
+* `node_info_request_seconds` (default **3600**) — at most one request per node per
+  window.
+
 ## Checking a config
 
 ```sh

@@ -17,6 +17,10 @@ All notable changes to this project will be documented in this file.
   is picked automatically.
 
 ### Added
+- Unknown senders are asked for their user info automatically (the packet the phone
+  app sends on "fetch user info"), so names appear without pressing anything. One
+  request per node per `node_info_request_seconds` (3600), switchable with
+  `lookup_node_info`.
 - `outbound_mode = listen_only`: receive from the mesh into Delta Chat, publish nothing.
 - `backlog_suppress_seconds` (60 by default): during the first 15 seconds after a
   connect, packets whose `rx_time` is older than the threshold are ignored, so a

@@ -188,6 +188,12 @@ class BrokerConfig:
         self.backlog_suppress_seconds = float(
             _conf_value(values, "backlog_suppress_seconds", DEFAULT_BACKLOG_SUPPRESS_SECONDS)
         )
+        self.lookup_node_info = str(
+            _conf_value(values, "lookup_node_info", "true")
+        ).strip().lower() not in ("0", "false", "no", "off")
+        self.node_info_request_seconds = float(
+            _conf_value(values, "node_info_request_seconds", 3600)
+        )
         self._keys = dict(keys)
         self.chats = dict(chats)
         self._decoded_keys: Dict[str, bytes] = {}
@@ -313,6 +319,7 @@ class MQTTConfig:
             "message_delay_seconds": float,
             "backlog_suppress_seconds": float,
             "outbound_mode": str,
+            "node_info_request_seconds": float,
         }
         for name, broker in self.brokers.items():
             prefix = "MQTT_" if name == DEFAULT_BROKER_NAME else f"MQTT_{_env_name(name)}_"
@@ -344,11 +351,15 @@ class MeshtasticMessage(ABC):
     def generate_message_id(self) -> int:
         return random.getrandbits(32)
 
+    def decorate_data(self, data_msg: mesh_pb2.Data) -> None:
+        """Hook for subclasses that need extra Data flags (see NodeInfoRequest)."""
+
     def encrypt_packet(self, packet: mesh_pb2.MeshPacket) -> bytes:
         data_msg = mesh_pb2.Data()
         data_msg.portnum = self.type
         data_msg.payload = self.payload
         data_msg.bitfield = 1
+        self.decorate_data(data_msg)
 
         nonce_packet_id = packet.id.to_bytes(8, "little")
         nonce_from_node = getattr(packet, "from").to_bytes(8, "little")
@@ -612,6 +623,29 @@ class MyNodeInfo(MeshtasticMessage):
         super().__init__(payload.SerializeToString(), config, channel_id)
 
 
+class NodeInfoRequest(MyNodeInfo):
+    """Ask one specific node to answer with its user info.
+
+    This is what the phone app does when you press "fetch user info": a NODEINFO_APP
+    packet addressed to the node with `want_response` set. The firmware replies with
+    its user info, but throttles itself (10 minutes between info sends, and it
+    suppresses replies to a requester it heard within 12 hours), so the caller must
+    rate-limit as well and treat a missing reply as normal.
+    """
+
+    def __init__(self, target: int, config: BrokerConfig, channel_id):
+        super().__init__(config, channel_id)
+        self.target = target
+
+    def packet(self) -> mesh_pb2.MeshPacket:
+        packet = super().packet()
+        packet.to = self.target
+        return packet
+
+    def decorate_data(self, data_msg: mesh_pb2.Data) -> None:
+        data_msg.want_response = True
+
+
 def node_label(broker: BrokerConfig) -> str:
     """Long name we announce on this broker, so nodes can tell the bridges apart."""
     if broker.label:
@@ -722,6 +756,7 @@ class BrokerRuntime:
         self._publish_lock = threading.Lock()
         self._last_publish = 0.0
         self.connected_at = 0.0
+        self._info_requests: Dict[int, float] = {}
 
     def publish(self, topic: str, payload: bytes) -> bool:
         """Publish from the Delta Chat thread; False when this broker is not connected.
@@ -756,6 +791,28 @@ class BrokerRuntime:
             finally:
                 self._last_publish = time.monotonic()
 
+    async def request_node_info(self, node_id: int, channel_id) -> bool:
+        """Ask a node for its user info, at most once per `node_info_request_seconds`.
+
+        Runs inside the MQTT loop: publish through the client directly instead of
+        `publish()`, which would block the very loop it waits on.
+        """
+        if not self.broker.lookup_node_info or self.client is None:
+            return False
+        now = time.monotonic()
+        last = self._info_requests.get(node_id, 0.0)
+        if now - last < self.broker.node_info_request_seconds:
+            return False
+        self._info_requests[node_id] = now
+        try:
+            message = NodeInfoRequest(node_id, self.broker, channel_id)
+            await self.client.publish(self.broker.publish_topic(channel_id), bytes(message))
+            print(f"MQTT {self.broker.name}: asked !{node_id:08x} for its user info")
+            return True
+        except Exception as error:
+            print(f"MQTT {self.broker.name}: node info request failed: {error}")
+            return False
+
     async def run(self, seen: RecentPackets) -> None:
         broker = self.broker
         self.loop = asyncio.get_running_loop()
@@ -772,7 +829,9 @@ class BrokerRuntime:
                     backoff = RECONNECT_INITIAL_SECONDS
                     await subscribe_and_initial_publish(client, broker)
                     async for message in client.messages:
-                        handle_incoming(broker, message.payload, seen, self.connected_at)
+                        await handle_incoming(
+                            broker, message.payload, seen, self.connected_at, self
+                        )
             except asyncio.CancelledError:
                 raise
             except aiomqtt.exceptions.MqttCodeError as error:
@@ -803,7 +862,8 @@ def is_backlogged(broker: BrokerConfig, packet: mesh_pb2.MeshPacket, connected_a
     return time.time() - rx_time > broker.backlog_suppress_seconds
 
 
-def handle_incoming(broker: BrokerConfig, payload: bytes, seen: RecentPackets, connected_at: float = 0.0) -> None:
+async def handle_incoming(broker: BrokerConfig, payload: bytes, seen: RecentPackets,
+                          connected_at: float = 0.0, runtime: "BrokerRuntime | None" = None) -> None:
     """Turn one MQTT message into a Delta Chat post, if this broker maps its channel."""
     envelope = mqtt_pb2.ServiceEnvelope()
     try:
@@ -827,7 +887,14 @@ def handle_incoming(broker: BrokerConfig, payload: bytes, seen: RecentPackets, c
         chat_id = broker.chats.get(envelope.channel_id)
         if chat_id is None:
             return
-        sender_name = nodes.get("!%08x" % sender, "%08x" % sender)
+        sender_key = "!%08x" % sender
+        sender_name = nodes.get(sender_key)
+        if sender_name is None:
+            # The mesh only announces names periodically, and the firmware throttles
+            # replies, so ask once and send this message with the short fallback.
+            sender_name = "%08x" % sender
+            if runtime is not None:
+                await runtime.request_node_info(sender, envelope.channel_id)
         account.get_chat_by_id(chat_id).send_message(
             text=parsed.text, override_sender_name=sender_name
         )
